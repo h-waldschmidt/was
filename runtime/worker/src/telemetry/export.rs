@@ -67,6 +67,7 @@ struct Event {
 
 enum Kind {
     Span {
+        parent: Option<std::num::NonZeroU64>,
         elapsed_ns: u64,
         execution_ns: u64,
         deadline_missed: bool,
@@ -76,13 +77,14 @@ enum Kind {
 }
 
 impl Source {
-    pub(super) fn record(&self, sample: Sample) {
+    pub(super) fn record(&self, sample: Sample, parent: Option<std::num::NonZeroU64>) {
         self.producer.send(Event {
             function: self.function,
             id: sample.id,
             trace: sample.trace_id,
             offset_ns: sample.release_ns,
             kind: Kind::Span {
+                parent,
                 elapsed_ns: sample.elapsed_ns,
                 execution_ns: sample.execution_ns,
                 deadline_missed: sample.deadline_missed,

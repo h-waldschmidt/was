@@ -1,9 +1,9 @@
 //! Worker job endpoints. Authorize and validate requests before queueing.
 use super::{JobStore, Rejection};
 use crate::{
-    Error, Input, Node, extract_trace_id, logger,
+    Error, Input, Node, extract_trace, logger,
     scheduler::{Function, Job, Payload},
-    trace_bytes, validated_payload,
+    trace_string, validated_payload,
 };
 use axum::{
     Json,
@@ -62,7 +62,7 @@ async fn submit_job(
         .jobs
         .pool(owner)
         .ok_or((StatusCode::FORBIDDEN, "job quota not configured"))?;
-    let trace_id = extract_trace_id(&headers);
+    let trace = extract_trace(&headers);
     let function = {
         let guard = node
             .functions
@@ -86,7 +86,7 @@ async fn submit_job(
         function: function.clone(),
         name,
         payload,
-        trace_id,
+        trace,
         guard,
     };
     let result = if let Some(journal) = &store.journal {
@@ -133,7 +133,7 @@ struct Pending {
     function: Arc<Function>,
     name: String,
     payload: Payload,
-    trace_id: Option<String>,
+    trace: Option<crate::TraceContext>,
     guard: InflightGuard,
 }
 
@@ -144,14 +144,14 @@ impl Pending {
             function,
             name,
             payload,
-            trace_id,
+            trace,
             guard,
         } = self;
         let queue = function.queue.as_ref().expect("validated invocation queue");
         let (reply, result) = oneshot::channel();
         let job = Job {
             release: Instant::now(),
-            trace_id: trace_bytes(&trace_id),
+            trace,
             input: payload,
             reply,
         };
@@ -159,6 +159,7 @@ impl Pending {
         let job_id = store.try_submit(&node.name, &name, queue, job, revision)?;
         let node_clone = node.clone();
         let fn_name = name.clone();
+        let trace_id = trace_string(trace.map(|ctx| ctx.id));
         let trace_for_log = trace_id.clone();
         tokio::spawn(async move {
             let res = result.await.ok();

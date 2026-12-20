@@ -144,7 +144,7 @@ impl Stats {
         }
     }
 
-    pub fn record(&self, sample: Sample) {
+    pub fn record(&self, sample: Sample, parent: Option<std::num::NonZeroU64>) {
         self.calls.fetch_add(1, Relaxed);
         self.misses
             .fetch_add(sample.deadline_missed as u64, Relaxed);
@@ -164,7 +164,7 @@ impl Stats {
         self.max.fetch_max(sample.elapsed_ns, Relaxed);
         self.histogram.record(sample.elapsed_ns);
         if let Some(source) = &self.export {
-            source.record(sample);
+            source.record(sample, parent);
         }
         // Observers may lose trace events, but cannot block a worker.
         if let Ok(mut traces) = self.traces.try_lock() {
@@ -223,13 +223,16 @@ mod tests {
             output: None,
         };
         for id in 0..=HISTORY {
-            stats.record(Sample {
-                id: id as u64,
-                ..event
-            });
+            stats.record(
+                Sample {
+                    id: id as u64,
+                    ..event
+                },
+                None,
+            );
         }
         let history = stats.traces.lock().unwrap();
-        stats.record(event);
+        stats.record(event, None);
         assert_eq!(history.len(), HISTORY);
         assert_eq!(history.front().unwrap().id, 1);
         assert_eq!(stats.lost.load(Relaxed), 1);
@@ -240,16 +243,19 @@ mod tests {
     fn histogram_buckets_are_cumulative_and_exact() {
         let stats = Stats::new();
         for elapsed_ns in [500, 12_000, 2_000_000_000] {
-            stats.record(Sample {
-                id: 1,
-                trace_id: None,
-                release_ns: 0,
-                elapsed_ns,
-                execution_ns: elapsed_ns,
-                deadline_missed: false,
-                status: "ok",
-                output: Some(1),
-            });
+            stats.record(
+                Sample {
+                    id: 1,
+                    trace_id: None,
+                    release_ns: 0,
+                    elapsed_ns,
+                    execution_ns: elapsed_ns,
+                    deadline_missed: false,
+                    status: "ok",
+                    output: Some(1),
+                },
+                None,
+            );
         }
         let mut rendered = String::new();
         stats.render(&mut rendered, r#"node="a",function="inc",class="rt""#);
