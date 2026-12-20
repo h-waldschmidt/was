@@ -1,0 +1,26 @@
+package was:sensor-summary@0.1.0;
+
+world sensor {
+    record limits {
+        low: s32,
+        high: s32,
+    }
+
+    record batch {
+        sensor: u32,
+        readings: tuple<s32, s32, s32, s32>,
+        limits: limits,
+    }
+
+    record summary {
+        sensor: u32,
+        outside: u32,
+        sum: s64,
+    }
+
+    enum invalid {
+        reversed-limits,
+    }
+
+    export summarize: func(input: batch) -> result<summary, invalid>;
+}

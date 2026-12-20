@@ -1,0 +1,6 @@
+{
+  "node": "telemetry",
+  "functions": [
+    {"name":"summary", "module":"target/telemetry.wasm", "class":"best_effort"}
+  ]
+}
