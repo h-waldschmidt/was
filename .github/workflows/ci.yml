@@ -12,7 +12,8 @@ jobs:
   test:
     env:
       GOFLAGS: -tags=zmq
-    timeout-minutes: 45
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -20,6 +21,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Make space for Rust and Docker builds
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: |
+          sudo rm -rf /usr/local/lib/android/sdk
+          df -h /
       - name: Install Linux toolchain dependencies
         if: runner.os == 'Linux'
         run: |
