@@ -45,3 +45,9 @@ WAS_TLS_CA=/etc/was/ca.pem target/was -operator -node https://192.0.2.10:8443 \
 ```
 
 This example permits deploying `inc` only. Deletion requires a `delete` list and the matching scope. The journal records allowed and denied changes by verified subjects. Invalid credentials return 401 before a decision. If the result is unknown, inspect worker state before retrying.
+
+## Rehearse on two hosts
+
+Build both checkouts. From the server host run `python3 tests/operator_peer.py USER@PEER /absolute/peer/checkout SERVER_IPV4`. The client needs network access to a temporary TLS port. The test issues disposable signed credentials, deploys a guest, checks a denied deletion and then deletes it with the correct scope.
+
+The test also copies a journal export over SSH. It compares a digest kept on the source with the remote copy before and after a deliberate edit. Both test copies are temporary. For retention, keep an independent protected digest and retain the original journal until the archive has been verified. This rehearsal does not exercise a live login provider or immutable storage.
