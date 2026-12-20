@@ -267,6 +267,26 @@ func TestKafkaSettlementRequiresPendingRecord(t *testing.T) {
 	}
 }
 
+func TestKafkaLateConfirmation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var confirm func(*kgo.Record, error)
+	err := confirmKafkaDLQ(ctx, &kgo.Record{}, func(_ context.Context, _ *kgo.Record, cb func(*kgo.Record, error)) {
+		confirm = cb
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("unexpected result: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { confirm(nil, nil); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("late callback blocked the producer")
+	}
+}
+
 func TestManagedKafkaDelivery(t *testing.T) {
 	b := &KafkaBroker{managed: true, topic: "t", pending: &kgo.Record{Topic: "t", Partition: 2, Offset: 4}, handle: &kafkaDelivery{2}}
 	cfg := Config{Target: "shm://a", Function: "process", ABI: "bytes"}
