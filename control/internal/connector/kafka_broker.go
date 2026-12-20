@@ -185,5 +185,18 @@ func (b *KafkaBroker) PublishDLQ(ctx context.Context, msg Message, reason string
 		headers = append(headers, kgo.RecordHeader{Key: "was-event-id", Value: []byte(msg.EventID)})
 	}
 	dlq := &kgo.Record{Topic: b.topic + ".dlq", Key: []byte(fmt.Sprintf("%d:%d", r.Partition, r.Offset)), Value: r.Value, Headers: headers}
-	return b.client.ProduceSync(ctx, dlq).FirstErr()
+	return confirmKafkaDLQ(ctx, dlq, b.client.TryProduce)
+}
+
+func confirmKafkaDLQ(ctx context.Context, dlq *kgo.Record, send func(context.Context, *kgo.Record, func(*kgo.Record, error))) error {
+	// The client can finish an in-flight idempotent write after the
+	// deadline. Never commit the original on an uncertain confirmation.
+	done := make(chan error, 1)
+	send(ctx, dlq, func(_ *kgo.Record, err error) { done <- err })
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("unknown Kafka dead-letter outcome: %w", ctx.Err())
+	}
 }
