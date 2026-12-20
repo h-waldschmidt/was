@@ -37,6 +37,7 @@ type Message struct {
 	EventID     string // Stable across retries and redelivery when EventSource is set.
 	producerID  string // Original publisher key for RabbitMQ or a durable webhook.
 	attempt     int64  // Guards settlement after a manual webhook redrive.
+	kafka       *kafkaDelivery
 	Topic       string
 	Payload     []byte
 	Traceparent string
@@ -110,12 +111,15 @@ func NewDispatcher(broker Broker, cfg Config) (*Dispatcher, error) {
 	if cfg.Concurrency < 1 {
 		cfg.Concurrency = 1
 	}
-	// Single-partition commits and AMQP publisher confirms require ordered delivery.
+	// Kafka commits and AMQP publisher confirms require ordered delivery.
 	switch broker.(type) {
 	case *KafkaBroker, *AMQPBroker:
 		if cfg.Concurrency != 1 {
 			return nil, fmt.Errorf("%T requires concurrency=1", broker)
 		}
+	}
+	if b, ok := broker.(*KafkaBroker); ok && b.managed && (cfg.EventSource == "" || cfg.MaxRetries > 3) {
+		return nil, errors.New("managed Kafka requires event-source and at most three retries")
 	}
 	if cfg.MaxRetries < 0 {
 		cfg.MaxRetries = 0

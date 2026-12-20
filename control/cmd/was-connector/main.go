@@ -130,6 +130,7 @@ func main() {
 		&cli.StringFlag{Name: "event-source", Usage: "stable source name for a JSON event_id and payload envelope (bytes on Redis, Kafka, RabbitMQ or durable HTTP)"},
 		&cli.StringFlag{Name: "group", Value: "was-group", Usage: "consumer group for kafka/redis"},
 		&cli.IntFlag{Name: "partition", Value: 0, Usage: "partition index for -broker kafka"},
+		&cli.BoolFlag{Name: "kafka-group", Usage: "let Kafka assign partitions, requires -group and -event-source"},
 		&cli.StringFlag{Name: "amqp-user", Value: "guest", Usage: "username for -broker rabbitmq"},
 		&cli.StringFlag{Name: "amqp-vhost", Value: "/", Usage: "vhost for -broker rabbitmq"},
 		&cli.StringFlag{Name: "listen", Value: "", Usage: "listen IP:port for -broker http (e.g. 192.168.1.10:8090)"},
@@ -151,6 +152,9 @@ func main() {
 }
 
 func runConnector(c *cli.Context) error {
+	if c.Bool("kafka-group") && (c.String("broker") != "kafka" || !c.IsSet("group") || c.IsSet("partition")) {
+		return fmt.Errorf("-kafka-group requires -broker kafka and -group, and excludes -partition")
+	}
 	if c.NArg() != 0 {
 		return fmt.Errorf("unexpected argument %q", c.Args().First())
 	}
@@ -226,7 +230,13 @@ func runConnector(c *cli.Context) error {
 		if c.Int("partition") < 0 || c.Int("partition") > math.MaxInt32 {
 			return fmt.Errorf("invalid kafka partition %d", c.Int("partition"))
 		}
-		kb, err := connector.NewKafkaBroker(c.String("broker-addr"), c.String("topic"), c.String("group"), int32(c.Int("partition")))
+		var kb *connector.KafkaBroker
+		var err error
+		if c.Bool("kafka-group") {
+			kb, err = connector.NewKafkaGroupBroker(c.String("broker-addr"), c.String("topic"), c.String("group"))
+		} else {
+			kb, err = connector.NewKafkaBroker(c.String("broker-addr"), c.String("topic"), c.String("group"), int32(c.Int("partition")))
+		}
 		if err != nil {
 			return err
 		}

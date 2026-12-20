@@ -14,8 +14,11 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// One dispatcher owns one explicit partition. The group stores offsets;
-// operators must not run competing owners of the same partition.
+// Each poll gets a unique handle, even when re-reading the same offset.
+type kafkaDelivery struct{ partition int32 }
+
+// Each dispatcher processes one record at a time. Assignment is either
+// explicit or managed by Kafka, never both for the same group.
 type KafkaBroker struct {
 	client       *kgo.Client
 	admin        *kadm.Client
@@ -23,9 +26,22 @@ type KafkaBroker struct {
 	partition    int32
 	started      bool
 	pending      *kgo.Record
+	managed      bool
+	handle       *kafkaDelivery
 }
 
 func NewKafkaBroker(addr, topic, group string, partition int32) (*KafkaBroker, error) {
+	return newKafkaBroker(addr, topic, group, partition, false)
+}
+
+func NewKafkaGroupBroker(addr, topic, group string) (*KafkaBroker, error) {
+	if group == "" {
+		return nil, errors.New("managed Kafka requires a group")
+	}
+	return newKafkaBroker(addr, topic, group, 0, true)
+}
+
+func newKafkaBroker(addr, topic, group string, partition int32, managed bool) (*KafkaBroker, error) {
 	addr, secure := strings.CutPrefix(addr, "kafkas://")
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || host == "" || partition < 0 || len(topic) > 245 || len(group) > 1024 {
@@ -41,14 +57,29 @@ func NewKafkaBroker(addr, topic, group string, partition int32) (*KafkaBroker, e
 	if secure {
 		opts = append(opts, kgo.DialTLSConfig(&tls.Config{MinVersion: tls.VersionTLS13}))
 	}
+	if managed {
+		// Hold assignment only through the current delivery. Four 10s calls,
+		// three 10s backoffs and DLQ/commit fit inside the rebalance window.
+		opts = append(opts, kgo.ConsumerGroup(group), kgo.ConsumeTopics(topic),
+			kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(),
+			kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.RebalanceTimeout(2*time.Minute))
+	}
 	cl, err := kgo.NewClient(opts...)
 	if err != nil {
 		return nil, err
 	}
-	return &KafkaBroker{client: cl, admin: kadm.NewClient(cl), topic: topic, group: group, partition: partition}, nil
+	return &KafkaBroker{client: cl, admin: kadm.NewClient(cl), topic: topic, group: group, partition: partition,
+		managed: managed, started: managed}, nil
 }
 
-func (b *KafkaBroker) Close() { b.client.Close() }
+func (b *KafkaBroker) Close() { b.client.CloseAllowingRebalance() }
+
+func (b *KafkaBroker) release() {
+	b.pending, b.handle = nil, nil
+	if b.managed {
+		b.client.AllowRebalance()
+	}
+}
 
 func (b *KafkaBroker) Receive(ctx context.Context) (Message, error) {
 	if b.pending != nil {
@@ -74,15 +105,18 @@ func (b *KafkaBroker) Receive(ctx context.Context) (Message, error) {
 	for {
 		fs := b.client.PollRecords(ctx, 1)
 		if err := fs.Err(); err != nil {
+			b.release()
 			return Message{}, fmt.Errorf("poll Kafka records: %w", err)
 		}
 		it := fs.RecordIter()
 		if it.Done() {
+			b.release()
 			continue
 		}
 		r := it.Next()
 		b.pending = r
-		msg := Message{Topic: r.Topic, ID: strconv.FormatInt(r.Offset, 10), Payload: r.Value}
+		b.handle = &kafkaDelivery{partition: r.Partition}
+		msg := Message{Topic: r.Topic, ID: strconv.FormatInt(r.Offset, 10), Payload: r.Value, kafka: b.handle}
 		for _, h := range r.Headers {
 			if h.Key == "traceparent" {
 				msg.Traceparent = string(h.Value)
@@ -94,7 +128,7 @@ func (b *KafkaBroker) Receive(ctx context.Context) (Message, error) {
 
 func (b *KafkaBroker) delivery(msg Message) (*kgo.Record, error) {
 	r := b.pending
-	if r == nil || msg.Topic != b.topic || msg.ID != strconv.FormatInt(r.Offset, 10) {
+	if r == nil || msg.kafka != b.handle || msg.Topic != b.topic || msg.ID != strconv.FormatInt(r.Offset, 10) {
 		return nil, errors.New("stale kafka delivery")
 	}
 	return r, nil
@@ -104,6 +138,13 @@ func (b *KafkaBroker) Ack(ctx context.Context, msg Message) error {
 	r, err := b.delivery(msg)
 	if err != nil {
 		return err
+	}
+	if b.managed {
+		if err := b.client.CommitRecords(ctx, r); err != nil {
+			return fmt.Errorf("commit Kafka group offset: %w", err)
+		}
+		b.release()
+		return nil
 	}
 	offsets := kadm.OffsetsList{{Topic: r.Topic, Partition: r.Partition, At: r.Offset + 1, LeaderEpoch: r.LeaderEpoch}}.Offsets()
 	result, err := b.admin.CommitOffsets(ctx, b.group, offsets)
@@ -117,7 +158,7 @@ func (b *KafkaBroker) Ack(ctx context.Context, msg Message) error {
 	if confirmation.Err != nil {
 		return confirmation.Err
 	}
-	b.pending = nil
+	b.release()
 	return nil
 }
 
@@ -130,7 +171,7 @@ func (b *KafkaBroker) Nack(ctx context.Context, msg Message, requeue bool) error
 		return err
 	}
 	b.client.SetOffsets(map[string]map[int32]kgo.EpochOffset{r.Topic: {r.Partition: {Epoch: r.LeaderEpoch, Offset: r.Offset}}})
-	b.pending = nil
+	b.release()
 	return nil
 }
 
