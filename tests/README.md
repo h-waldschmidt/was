@@ -1,6 +1,8 @@
 # Testing WAS
 
-Run from the repository root. Native targets use the [build toolchain](../docs/getting-started.md#build-tools) and the host’s shared memory. Container tests use Make, Docker with Linux containers and Python 3.9 or later. The tenant and broker tests also require Docker Compose. No second host is needed.
+Run from the repository root. Native targets use the [build toolchain](../docs/getting-started.md#build-tools) and the host’s shared memory. Container tests use Make, Docker with Linux containers and Python 3.9 or later. The tenant and broker tests also require Docker Compose.
+
+Start with `make test lint`. Add `make brokers test-delivery docker-e2e test-tenants` for Docker. For a release, see [live infrastructure](../docs/live-checks.md), [two hosts](../docs/operators.md#rehearse-on-two-hosts) and [latency comparisons](#compare-release-builds).
 
 | Target | Coverage |
 | --- | --- |
@@ -20,6 +22,7 @@ Run from the repository root. Native targets use the [build toolchain](../docs/g
 | `make stress` | Background traffic, metric accounting, low file limits and recovery. Requires Python and a non-loopback IPv4 interface. |
 | `make brokers` | Native client and worker with Redis, RabbitMQ and Redpanda on temporary loopback ports. Check stable IDs on dead letters, missing RabbitMQ queues, redelivery after RabbitMQ restart and committed offsets across Kafka restart. Requires Docker Compose and Python. |
 | `make test-delivery` | [Broker latency, replay and Kafka group recovery](../docs/delivery.md) with a native worker and temporary Docker brokers. |
+| `make test-tinygo` | Generate, build and deploy TinyGo integer and byte templates. Check direct and proxy calls through 64 KiB. Requires TinyGo and a compatible Go installation. |
 | `make test-tenants` | Check private IPC, container limits, same-name deployments, job and trace isolation, [neighbor latency under CPU and memory pressure](../docker/README.md#isolated-workers) and continued service after a peer is killed. |
 | `make docker-e2e` | Two containers with separate IPC namespaces, an internal bridge, HTTP events, durable webhook publisher and operator roles over mTLS, conditional deployment and deletion, SPIFFE function grants, SIGHUP revocation and re-registration, Rust worker registration, renewal, expiry, recovery, drain and replacement, durable deployment and deletion records, cross-function and cross-caller job denial, isolated result eviction, trace filtering, registration, mixed routing and failover |
 | `make perf-state` | Compare fresh and stateful core instances with integer and byte payloads on direct and proxied routes. Add `RATE=3000` for fixed-rate arrivals. |
