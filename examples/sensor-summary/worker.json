@@ -1,0 +1,6 @@
+{
+  "node": "sensors",
+  "functions": [
+    {"name":"summary", "module":"target/sensor-summary.wasm", "class":"best_effort"}
+  ]
+}
