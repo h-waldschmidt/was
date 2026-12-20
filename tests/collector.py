@@ -116,6 +116,9 @@ storage:
 
 
 if __name__ == "__main__":
+    for key in list(os.environ):
+        if key.startswith(("WAS_", "SPIFFE_")):
+            del os.environ[key]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("collector", type=Path)
     args = parser.parse_args()
