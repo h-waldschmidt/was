@@ -563,3 +563,253 @@ pub(super) async fn delete_function(
     .await
     .map_err(|_| POISONED)?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Input, invoke, jobs, logger};
+    use axum::http::HeaderMap;
+    use std::{
+        sync::{RwLock, atomic::AtomicUsize},
+        time::Instant,
+    };
+
+    fn encode_base64(data: &[u8]) -> String {
+        use base64::prelude::*;
+        BASE64_STANDARD.encode(data)
+    }
+
+    #[test]
+    fn invalid_deployment_conditions_cannot_be_ignored() {
+        let body = serde_json::json!({"name":"calc","wasm_b64":"AA=="});
+        assert!(serde_json::from_value::<DeployRequest>(body.clone()).is_ok());
+        for key in ["if_revision", "create_only", "require_same_interface"] {
+            for value in [serde_json::Value::Null, serde_json::json!("")] {
+                let mut invalid = body.clone();
+                invalid[key] = value;
+                assert!(serde_json::from_value::<DeployRequest>(invalid).is_err());
+            }
+        }
+        let invalid: DeployRequest = serde_json::from_value(serde_json::json!({
+            "name":"calc", "wasm_b64":"AA==", "create_only":true, "require_same_interface":true
+        }))
+        .unwrap();
+        assert!(matches!(
+            Change::Upload(Box::new(invalid)).check_current(&test_node(), "calc"),
+            Err((StatusCode::BAD_REQUEST, _))
+        ));
+    }
+
+    #[test]
+    fn base64_decode_valid_and_invalid() {
+        for raw in [
+            b"a".as_slice(),
+            b"ab",
+            b"abc",
+            b"hello wasm!",
+            &[0, 255, 1, 2],
+        ] {
+            assert_eq!(decode_base64(&encode_base64(raw)).unwrap(), raw);
+        }
+        for bad in ["", "abc", "a===", "!!!!", "AB==", "AAB="] {
+            assert!(decode_base64(bad).is_err());
+        }
+    }
+
+    fn test_node() -> Arc<Node> {
+        Arc::new(Node {
+            name: "dyn".into(),
+            engine: guest::engine().unwrap(),
+            epoch: Instant::now(),
+            functions: RwLock::new(BTreeMap::new()),
+            deployments: Deployments::default(),
+            async_inflight: Arc::new(AtomicUsize::new(0)),
+            jobs: jobs::Pools::default(),
+            logger: Arc::new(logger::AsyncLogger::disabled()),
+        })
+    }
+
+    #[tokio::test]
+    async fn pinned_generation_bounds_replacement_and_releases_slots_after_drain() {
+        let node = test_node();
+        let slots = &node.deployments.slots;
+        // Simulate other functions occupying all but two resident slots.
+        let _busy = node
+            .deployments
+            .reserve(scheduler::MAX_RESIDENT_SLOTS - 2)
+            .unwrap();
+        let wasm = wat::parse_str(
+            r#"(module (func (export "run") (param i32) (result i32) local.get 0))"#,
+        )
+        .unwrap();
+        let deploy = |bytes: &[u8]| {
+            let request = serde_json::json!({"name":"echo", "wasm_b64":encode_base64(bytes)});
+            deploy_function(
+                State(node.clone()),
+                Json(serde_json::from_value(request).unwrap()),
+            )
+        };
+        assert_eq!(
+            deploy(b"invalid").await.unwrap_err().0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(slots.available_permits(), 2);
+        assert_eq!(deploy(&wasm).await.unwrap().status(), StatusCode::CREATED);
+        let pinned = node.functions.read().unwrap()["echo"].clone();
+        assert_eq!(deploy(&wasm).await.unwrap().status(), StatusCode::OK);
+        let active = node.functions.read().unwrap()["echo"].clone();
+        assert_eq!(
+            deploy(&wasm).await.unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(Arc::ptr_eq(
+            &active,
+            &node.functions.read().unwrap()["echo"]
+        ));
+        drop(pinned);
+        let freed = tokio::time::timeout(std::time::Duration::from_secs(2), slots.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(freed);
+        assert_eq!(deploy(&wasm).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn dynamic_deploy_list_hot_reload_and_delete() {
+        let node = test_node();
+        let mut inventory = node.deployments.inventory();
+        let v1 = wat::parse_str(
+            r#"(module (func (export "run") (param i32) (result i32) local.get 0 i32.const 1 i32.add))"#,
+        )
+        .unwrap();
+        let v2 = wat::parse_str(
+            r#"(module (func (export "run") (param i32) (result i32) local.get 0 i32.const 10 i32.add))"#,
+        )
+        .unwrap();
+
+        let body = serde_json::json!({"name":"other","wasm_b64":encode_base64(&v1)});
+        let mismatch = deploy_named(
+            State(node.clone()),
+            Path("add".into()),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(mismatch.0, StatusCode::BAD_REQUEST);
+        assert!(node.functions.read().unwrap().is_empty());
+        assert!(!inventory.has_changed().unwrap());
+
+        // Deploy v1 -> 201 Created.
+        let r = deploy_function(
+            State(node.clone()),
+            Json(DeployRequest {
+                name: "add".into(),
+                wasm_b64: encode_base64(&v1),
+                create_only: true,
+                if_revision: None,
+                require_same_interface: false,
+                class: "best_effort".into(),
+                period_us: None,
+                deadline_us: None,
+                max_queue_us: None,
+                input: None,
+                fuel: None,
+                stateful: false,
+                concurrency: None,
+                env: BTreeMap::new(),
+                capabilities: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        assert!(inventory.has_changed().unwrap());
+        let first = inventory.borrow_and_update()["add"].clone();
+        assert_eq!(first.sha256, guest::sha256_hex(&v1));
+
+        // List functions -> contains "add".
+        let listed = list_functions(State(node.clone())).await.unwrap();
+        let body = axum::body::to_bytes(listed.into_body(), 4096)
+            .await
+            .unwrap();
+        let arr: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(arr[0]["name"], "add");
+        assert_eq!(arr[0]["abi"], "i32");
+
+        // Invoke v1 -> 6.
+        let inv1 = invoke(
+            State(node.clone()),
+            Path("add".into()),
+            HeaderMap::new(),
+            Json(Input::I32 { input: 5 }),
+        )
+        .await
+        .unwrap();
+        let b1 = axum::body::to_bytes(inv1.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&b1).unwrap()["output"],
+            6
+        );
+
+        // Hot-reload v2 -> 200 OK, invoke -> 15.
+        let r2 = deploy_function(
+            State(node.clone()),
+            Json(DeployRequest {
+                name: "add".into(),
+                wasm_b64: encode_base64(&v2),
+                create_only: false,
+                if_revision: None,
+                require_same_interface: true,
+                class: "best_effort".into(),
+                period_us: None,
+                deadline_us: None,
+                max_queue_us: None,
+                input: None,
+                fuel: None,
+                stateful: false,
+                concurrency: Some(2),
+                env: BTreeMap::new(),
+                capabilities: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert!(inventory.has_changed().unwrap());
+        let second = inventory.borrow_and_update()["add"].clone();
+        assert_eq!(second.sha256, guest::sha256_hex(&v2));
+        assert_eq!(first.contract_sha256, second.contract_sha256);
+        let inv2 = invoke(
+            State(node.clone()),
+            Path("add".into()),
+            HeaderMap::new(),
+            Json(Input::I32 { input: 5 }),
+        )
+        .await
+        .unwrap();
+        let b2 = axum::body::to_bytes(inv2.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&b2).unwrap()["output"],
+            15
+        );
+
+        // Delete -> 200 OK, subsequent invoke -> 404.
+        let del = delete_function(State(node.clone()), Path("add".into()))
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(inventory.has_changed().unwrap());
+        assert!(inventory.borrow_and_update().is_empty());
+        let missing = invoke(
+            State(node),
+            Path("add".into()),
+            HeaderMap::new(),
+            Json(Input::I32 { input: 5 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.headers()["was-admission"], "rejected");
+    }
+}
