@@ -1086,7 +1086,9 @@ mod tests {
             local.get 0 if loop br 0 end end i32.const 9))"#,
         )
         .unwrap();
-        let mut guest = Guest::load(&eng, &wasm, 100_000_000).unwrap();
+        // A fast host can burn 100 million units before the third 10 ms
+        // tick. Keep a finite backstop, well beyond the interrupt budget.
+        let mut guest = Guest::load(&eng, &wasm, 4_000_000_000).unwrap();
         guest.set_max_wall(Duration::from_millis(30));
         let start = std::time::Instant::now();
         let err = guest.invoke(1).unwrap_err();
