@@ -232,7 +232,8 @@ func run(args []string, out io.Writer) error {
 		&cli.StringFlag{Name: "contract", Usage: "also require this contract SHA-256 (requires -build)"},
 		&cli.StringFlag{Name: "nodes", Value: "shm://a", Usage: "comma-separated replicas (shm://NAME or remote IP:port)"},
 		&cli.StringFlag{Name: "node", Value: "", Usage: "target shm://NAME or remote IP:port overriding -nodes"},
-		&cli.StringFlag{Name: "worker", Usage: "private worker name for SPIFFE deployments, jobs and traces"},
+		&cli.StringFlag{Name: "worker", Usage: "private worker name for scoped deployments, jobs and traces"},
+		&cli.BoolFlag{Name: "operator", Usage: "use WAS_OPERATOR_TOKEN for a named worker deployment or deletion"},
 		&cli.StringFlag{Name: "scheduler", Value: "", Usage: "placement scheduler (shm://NAME or remote IP:port) for leased direct calls"},
 		&cli.Int64Flag{Name: "start-at", Usage: "first fixed-rate arrival in Unix milliseconds (after warm-up)"},
 		&cli.BoolFlag{Name: "preconnect", Usage: "attach all local handles before a fixed-rate bench"},
@@ -340,13 +341,29 @@ func execute(c *cli.Context) error {
 	worker := c.String("worker")
 	id, server := os.Getenv("WAS_SPIFFE_ID"), os.Getenv("WAS_SPIFFE_SERVER_ID")
 	workload := id != "" || server != ""
+	operator := c.Bool("operator")
+	var operatorToken string
+	if operator {
+		target := c.String("node")
+		if workload || os.Getenv("WAS_AUTH_TOKEN") != "" || os.Getenv("WAS_ADMIN_TOKEN") != "" {
+			return errors.New("-operator cannot be combined with workload or shared credentials")
+		}
+		if (cmd != "deploy" && cmd != "delete") || !local.Valid("shm://"+worker) ||
+			!strings.HasPrefix(target, "https://") || !local.Remote(target) || c.IsSet("scheduler") || c.IsSet("nodes") {
+			return errors.New("-operator requires deploy or delete with -worker NAME and one -node https://IP:port")
+		}
+		operatorToken = os.Getenv("WAS_OPERATOR_TOKEN")
+		if operatorToken == "" {
+			return errors.New("-operator requires WAS_OPERATOR_TOKEN")
+		}
+	}
 	switch cmd {
 	case "async", "job", "bench-jobs", "deploy", "delete", "logs", "traces":
 		if workload && !local.Valid("shm://"+worker) {
 			return errors.New("SPIFFE requires -worker NAME for this operation")
 		}
-		if !workload && c.IsSet("worker") {
-			return errors.New("-worker requires SPIFFE")
+		if !workload && !operator && c.IsSet("worker") {
+			return errors.New("-worker requires SPIFFE or -operator")
 		}
 	default:
 		if c.IsSet("worker") {
@@ -518,7 +535,9 @@ func execute(c *cli.Context) error {
 	}
 	tr := local.NewTransport(remoteTr)
 	var baseTransport http.RoundTripper = tr
-	if tok, admin := os.Getenv("WAS_AUTH_TOKEN"), os.Getenv("WAS_ADMIN_TOKEN"); tok != "" || admin != "" || c.Bool("trace") {
+	if operator {
+		baseTransport = authTransport{base: baseTransport, token: operatorToken, trace: c.Bool("trace")}
+	} else if tok, admin := os.Getenv("WAS_AUTH_TOKEN"), os.Getenv("WAS_ADMIN_TOKEN"); tok != "" || admin != "" || c.Bool("trace") {
 		baseTransport = authTransport{base: baseTransport, token: tok, adminToken: admin, trace: c.Bool("trace")}
 	}
 	client := &http.Client{
@@ -616,7 +635,7 @@ func execute(c *cli.Context) error {
 	}
 	if cmd == "deploy" {
 		endpoint := local.Base(host) + "/functions"
-		if workload {
+		if workload || operator {
 			endpoint += "/" + name
 		}
 		data, err := deployFunc(client, endpoint, wasmPath, deployment{
