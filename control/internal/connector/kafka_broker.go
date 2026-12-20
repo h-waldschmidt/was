@@ -53,7 +53,13 @@ func newKafkaBroker(addr, topic, group string, partition int32, managed bool) (*
 	if group == "" {
 		group = "was-group"
 	}
-	opts := []kgo.Opt{kgo.SeedBrokers(addr), kgo.FetchIsolationLevel(kgo.ReadCommitted()), kgo.FetchMaxBytes(4 << 20), kgo.FetchMaxPartitionBytes(1 << 20), kgo.FetchMaxWait(200 * time.Millisecond), kgo.MaxBufferedRecords(1), kgo.RecordDeliveryTimeout(5 * time.Second)}
+	opts := []kgo.Opt{
+		kgo.SeedBrokers(addr), kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.FetchMaxBytes(4 << 20), kgo.FetchMaxPartitionBytes(1 << 20), kgo.FetchMaxWait(200 * time.Millisecond),
+		// Dead letters are confirmed one at a time, so there is no batch to wait for.
+		kgo.ProducerLinger(0), kgo.MaxBufferedRecords(1), kgo.RecordDeliveryTimeout(5 * time.Second),
+	}
 	if secure {
 		opts = append(opts, kgo.DialTLSConfig(&tls.Config{MinVersion: tls.VersionTLS13}))
 	}
@@ -61,8 +67,7 @@ func newKafkaBroker(addr, topic, group string, partition int32, managed bool) (*
 		// Hold assignment only through the current delivery. Four 10s calls,
 		// three 10s backoffs and DLQ/commit fit inside the rebalance window.
 		opts = append(opts, kgo.ConsumerGroup(group), kgo.ConsumeTopics(topic),
-			kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(),
-			kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.RebalanceTimeout(2*time.Minute))
+			kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(), kgo.RebalanceTimeout(2*time.Minute))
 	}
 	cl, err := kgo.NewClient(opts...)
 	if err != nil {

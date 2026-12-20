@@ -230,6 +230,30 @@ func amqpMethodPayload(classID, methodID uint16, args []byte) []byte {
 	return buf.Bytes()
 }
 
+func TestKafkaConsumerPolicy(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		b, err := newKafkaBroker("127.0.0.1:0", "jobs", "workers", 0, managed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		get := b.client.OptValue
+		if got := get(kgo.ConsumeResetOffset); got != kgo.NewOffset().AtStart() {
+			t.Errorf("managed=%t: unexpected offset reset %v", managed, got)
+		}
+		if get(kgo.ProducerLinger) != time.Duration(0) || get(kgo.MaxBufferedRecords) != int64(1) {
+			t.Errorf("managed=%t: dead letters must be sent individually without delay", managed)
+		}
+		if managed {
+			if get(kgo.ConsumerGroup) != "workers" || get(kgo.DisableAutoCommit) != true || get(kgo.BlockRebalanceOnPoll) != true {
+				t.Error("managed delivery requires group ownership through explicit commit")
+			}
+		} else if get(kgo.ConsumerGroup) != "" {
+			t.Error("manual partition assignment must not join the group")
+		}
+	}
+}
+
 func TestKafkaOffsetDisconnectIsAnError(t *testing.T) {
 	// Exercise the real offset lookup without waiting for network retries.
 	client, err := kgo.NewClient(kgo.SeedBrokers("localhost:9092"), kgo.RequestRetries(0),
