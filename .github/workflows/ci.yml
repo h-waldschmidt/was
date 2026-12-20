@@ -78,7 +78,7 @@ jobs:
           python3 tests/performance.py --samples 100 --network target/network.jsonl
       - name: Verify acknowledgements and dead letters
         if: runner.os == 'Linux'
-        run: make brokers
+        run: make brokers test-delivery
 
       - name: Check out base revision for the advisory latency comparison
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
