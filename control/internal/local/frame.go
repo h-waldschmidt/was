@@ -17,6 +17,16 @@ func RejectedBeforeDispatch(resp *http.Response) bool {
 		resp.Header.Get("Was-Admission") == "rejected"
 }
 
+// Traceparent drops ambiguous headers before a proxy or IPC frame can
+// reduce them to one apparently valid parent. The worker parses the fields.
+func Traceparent(header http.Header) string {
+	values := header.Values("Traceparent")
+	if len(values) != 1 || !validTraceparentToken([]byte(values[0])) {
+		return ""
+	}
+	return values[0]
+}
+
 // The caller owns buf until the response is copied out. Read directly into
 // that frame, including for bodies of unknown length. The extra byte detects
 // oversize input without trusting Content-Length.
@@ -32,10 +42,7 @@ func requestFrame(r *http.Request, buf *frameBuffer) ([]byte, error) {
 	if strings.ContainsAny(uri, " \r\n") {
 		return nil, errors.New("invalid request URI")
 	}
-	tp := r.Header.Get("Traceparent")
-	if !validTraceparentToken([]byte(tp)) {
-		tp = ""
-	}
+	tp := Traceparent(r.Header)
 	headerLen := len(method) + 1 + len(uri) + 1
 	if tp != "" {
 		headerLen += 1 + len(tp)

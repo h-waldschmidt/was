@@ -121,7 +121,7 @@ func (s *scheduler) forward(w http.ResponseWriter, r *http.Request, target, path
 		}
 		req.URL.Path, req.URL.RawQuery = path, query
 		req.Header.Set("Content-Type", contentType)
-		if tp := r.Header.Get("Traceparent"); tp != "" {
+		if tp := local.Traceparent(r.Header); tp != "" {
 			req.Header.Set("Traceparent", tp)
 		}
 		if s.authToken != "" && !local.Valid(n.Address) {
