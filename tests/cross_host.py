@@ -2,9 +2,11 @@
 import argparse
 import ipaddress
 import json
+import os
 from pathlib import Path
 import select
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -20,6 +22,24 @@ def line(stream, limit):
     return data
 
 
+def finish_service(server):
+    # EOF lets the wrapper stop its listeners and remove the private state.
+    try:
+        server.stdin.close()
+    except BrokenPipeError:
+        pass
+    try:
+        return server.wait(timeout=25)
+    except subprocess.TimeoutExpired:
+        # A stuck wrapper must not leave the worker or webhook behind.
+        try:
+            os.killpg(server.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        server.wait()
+        raise
+
+
 def exercise(args, registration):
     worker_ip = args.remote_ip if registration else ""
     command = "cd " + shlex.quote(args.remote_dir) + " && " + shlex.join(
@@ -30,7 +50,8 @@ def exercise(args, registration):
     # with a temporary endpoint, server certificate and single-test credentials.
     with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as peer:
         try:
-            with subprocess.Popen(service, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+            with subprocess.Popen(service, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  start_new_session=True) as server:
                 try:
                     peer_cert = line(peer.stdout, 8192)
                     server.stdin.write(peer_cert)
@@ -43,10 +64,9 @@ def exercise(args, registration):
                     peer.stdin.write(json.dumps(config).encode() + b"\n")
                     peer.stdin.close()
                     code = peer.wait(timeout=90)
-                    server.stdin.close()
-                    check(server.wait(timeout=15) == 0 and code == 0, "cross-host exchange failed")
                 finally:
-                    stop(server)
+                    status = finish_service(server)
+                check(status == 0 and code == 0, "cross-host exchange failed")
         finally:
             stop(peer)
 
