@@ -308,3 +308,26 @@ func TestSPIFFERequiresSingleHTTPSProxy(t *testing.T) {
 		}
 	}
 }
+
+func TestOperatorTarget(t *testing.T) {
+	for _, name := range []string{"WAS_AUTH_TOKEN", "WAS_ADMIN_TOKEN", "WAS_SPIFFE_ID", "WAS_SPIFFE_SERVER_ID"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("WAS_OPERATOR_TOKEN", "secret")
+	for _, args := range [][]string{
+		{"-node", "shm://test", "-worker", "a", "delete", "fn"},
+		{"-node", "192.0.2.1:443", "-worker", "a", "delete", "fn"},
+		{"-node", "https://192.0.2.1:443", "delete", "fn"},
+		{"-node", "https://192.0.2.1:443", "-worker", "a", "invoke", "fn", "1"},
+		{"-node", "https://192.0.2.1:443", "-worker", "a", "-scheduler", "shm://s", "delete", "fn"},
+	} {
+		if err := run(append([]string{"-operator"}, args...), io.Discard); err == nil || !strings.Contains(err.Error(), "-operator requires") {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	t.Setenv("WAS_ADMIN_TOKEN", "shared")
+	err := run([]string{"-operator", "-node", "https://192.0.2.1:443", "-worker", "a", "delete", "fn"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("mixed credentials: %v", err)
+	}
+}
