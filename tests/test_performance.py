@@ -1,7 +1,12 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from performance import compare, validate, NETWORK, SENSOR
+from performance import compare, compare_builds, validate, LOCAL, NETWORK, SENSOR
 
 
 class PerformanceTests(unittest.TestCase):
@@ -10,6 +15,35 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(compare([100]*3, [100]*3)[-1], "no warning")
         self.assertEqual(compare([100]*3, [101, 190, 135])[-1], "inconclusive")
         self.assertEqual(compare([99, 101, 100], [101, 122, 128])[-1], "inconclusive")
+
+    def test_one_slow_route_is_visible_when_the_others_improve(self):
+        routes = {"perf": LOCAL, "docker-perf": NETWORK, "perf-sensor": SENSOR}
+        reference = Path("reference")
+
+        def benchmark(command, *, cwd, **kwargs):
+            reports = []
+            for name in routes[command[2]]:
+                ns = 100_000 if cwd == reference else 80_000
+                p99 = 130_000 if cwd != reference and name == "proxy/msgpack/wide" else ns
+                times = {"p50": ns, "p95": ns, "p99": p99, "p99.9": p99, "max": p99}
+                row = dict(function="inc", via=name, samples=10000, round_trip_ns=times)
+                if name in SENSOR:
+                    via, encoding, case = name.split("/")
+                    row.update(function="summary", via=via, encoding=encoding, case=case,
+                               abi="wit" if encoding == "json" else "raw",
+                               output_checked=True, input_bytes=10, output_bytes=8)
+                if row.get("abi") != "raw":
+                    row.update(worker_elapsed_ns=times, execution_ns=times)
+                reports.append(json.dumps(row))
+            return "\n".join(reports)
+
+        warnings = StringIO()
+        with TemporaryDirectory() as output, redirect_stderr(warnings), redirect_stdout(StringIO()):
+            with patch("performance.subprocess") as runner:
+                runner.check_output.side_effect = benchmark
+                compare_builds(reference, 10000, Path(output))
+        self.assertEqual(warnings.getvalue().splitlines(),
+                         ["::warning::proxy/msgpack/wide p99 regression (+30.0%)"])
 
     def test_report(self):
         times = dict.fromkeys(["p50", "p95", "p99", "p99.9", "max"], 100)

@@ -55,7 +55,7 @@ The [engineering review and local measurements](performance.md) cover the direct
 
 ### Flag performance regressions on pull requests
 
-The [CI workflow](../.github/workflows/ci.yml) checks 100-call reports and runs an advisory Linux comparison against the PR base. See [the test guide](../tests/README.md) for the initial thresholds. Hosted execution and calibration remain open.
+[Local verification](../tests/README.md#local-verification) checks short reports on both hosts. Use a separate base checkout for the full Linux comparison. A [calibration test](../tests/test_performance.py) slows a single MessagePack route while the others improve. Treat timing warnings as advisory until repeated identical builds establish the false alarm rate. Require passing local checks for the reviewed commit before merging.
 
 Before requiring a passing check, compare identical builds to measure false alarms, then deliberately slow one route and verify the warning names it even when other routes improve. Record p99.9 and saturation curves separately on controlled hardware.
 
@@ -87,7 +87,7 @@ Use maintained authentication and cryptography libraries throughout. For other c
 ## Independent experiments
 
 * **Logging.** Compare the existing async logger with [Quill](https://github.com/odygrd/quill). Wrap its C++ API in a small C interface and generate Rust bindings with bindgen. Use identical records, sinks and concurrency. Measure producer time, invocation p99.9, CPU, drops, shutdown flush and build complexity. Keep durable audit records separate.
-* **Runtime and transport.** Compare optional WAMR and Wasmtime on the same guests and limits. Profile copying and network time before adding another protocol. Check TinyGo templates, hosted CI and optional WASI paths separately. Dedicated Linux timing tests and physical cross-host tests can follow the portable suite.
+* **Runtime and transport.** Compare optional WAMR and Wasmtime on the same guests and limits. Profile copying and network time before adding another protocol. Check TinyGo templates, local verification and optional WASI paths separately. Dedicated Linux timing tests and physical cross-host tests can follow the portable suite.
 
 ## Before public release
 

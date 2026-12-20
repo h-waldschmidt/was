@@ -4,6 +4,20 @@ Run from the repository root. Native targets use the [build toolchain](../docs/g
 
 Start with `make test lint`. Add `make brokers test-delivery docker-e2e test-tenants` for Docker. For a release, see [live infrastructure](../docs/live-checks.md), [two hosts](../docs/operators.md#rehearse-on-two-hosts) and [latency comparisons](#compare-release-builds).
 
+## Local verification
+
+Run [the verification script](../scripts/ci.sh) on macOS and Linux for the commit being reviewed. Install pkg-config and ZeroMQ development headers on both hosts. Linux also needs Docker Compose and the Rust targets `wasm32-unknown-unknown` and `wasm32-wasip2`.
+
+```sh
+bash scripts/ci.sh
+```
+
+Both hosts run unit, lint, race, recovery, rollout, routing and local performance checks with ZeroMQ enabled. Linux also checks WASI, guest memory, structured payloads, telemetry, network transports, tenant isolation and live brokers. A failed command stops the run.
+
+On Linux, use `bash scripts/ci.sh ../was-base` to include a full latency comparison against a separate, trusted checkout of the base commit. The comparison builds and executes both trees. Keep their build directories separate. Review the results before merging and rerun checks after changes.
+
+## Test targets
+
 | Target | Coverage |
 | --- | --- |
 | `make unit` | Rust workspace and Go packages, including audit crash recovery, failed journal writes, SPIFFE authorization, worker identity and lease conflicts, job admission and result byte accounting, per-caller and tenant saturation and recovery, live ID and leaf revocation, invalid policy recovery, certificate rotation and trust removal using a local Workload API fixture |
@@ -57,7 +71,9 @@ The payload test invokes `upper` on all 256 byte values repeated to 4 KiB and 48
 * `worker_elapsed_ns` starts at submission and ends when the guest returns. It includes queueing.
 * `execution_ns` covers the worker’s guest invocation, including runtime bookkeeping.
 
-Percentiles are computed independently. Subtracting p99 values does not give the p99 of network time. A serial client slows down when the server stalls. Use this test to compare warm paths, then test the intended arrival rate and payload mix on deployment hardware. The short CI jobs check report shape. The Linux PR job also alternates three 10,000-call runs of the base and candidate for each suite. It reports per-route median and p99 changes in the job summary and attaches raw samples. Warnings are advisory. A slowdown must exceed 10% and the observed relative range, and repeat in all three pairs. A range over 25% or an unconfirmed slowdown above 10% is inconclusive. These initial heuristics need calibration.
+Percentiles are computed independently. Subtracting p99 values does not give the p99 of network time. A serial client slows down when the server stalls. Use this test to compare warm paths, then test the intended arrival rate and payload mix on deployment hardware.
+
+The short checks validate report structure. The full comparison alternates three 10,000-call runs per build for each suite. It prints per-route median and p99 changes and saves samples in `target/comparison/`. Timing warnings are advisory. A slowdown must exceed 10% and the observed relative range, and repeat in all three pairs. A range over 25% or an unconfirmed slowdown above 10% is inconclusive. These initial heuristics need calibration.
 
 ```sh
 python3 tests/performance.py --samples 10000 --local local.jsonl --budget-ns 500000
