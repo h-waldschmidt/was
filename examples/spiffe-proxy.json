@@ -1,0 +1,28 @@
+{
+  "listen": "192.0.2.10:8443",
+  "heartbeat_ttl_ms": 15000,
+  "nodes": [
+    {"address": "shm://worker", "capacity": 2, "spiffe_id": "spiffe://example.org/a/worker"}
+  ],
+  "spiffe": {
+    "max_in_flight": 2,
+    "revocations_file": "/etc/was/revocations.json",
+    "audit_db": "/var/lib/was/audit/events.db",
+    "id": "spiffe://example.org/a/proxy",
+    "grants": [
+      {
+        "client": "spiffe://example.org/a/caller",
+        "max_in_flight": 1,
+        "invoke": ["inc"],
+        "submit": ["inc"],
+        "jobs": ["inc"]
+      },
+      {
+        "client": "spiffe://example.org/a/operator",
+        "deploy": ["demo"],
+        "delete": ["demo"],
+        "traces": ["demo"]
+      }
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "listen": "shm://scheduler",
+  "nodes": [
+    {"address": "shm://a", "capacity": 2},
+    {"address": "shm://b", "capacity": 2}
+  ]
+}
