@@ -119,19 +119,26 @@ impl Client {
         let id = attribute("was.invocation.id", &event.id.to_string());
         match event.kind {
             Kind::Span {
+                parent,
                 elapsed_ns,
                 execution_ns,
                 deadline_missed,
                 status,
-            } => json!({
-                "traceId":trace_id, "spanId":span_id, "name":event.function.as_str(), "kind":1,
-                "startTimeUnixNano":time.to_string(),
-                "endTimeUnixNano":time.saturating_add(elapsed_ns).to_string(),
-                "status":{"code":if status == "ok" { 0 } else { 2 }},
-                "attributes":[id, attribute("was.status", status),
-                    {"key":"was.execution_ns","value":{"intValue":execution_ns.to_string()}},
-                    {"key":"was.deadline_missed","value":{"boolValue":deadline_missed}}]
-            }),
+            } => {
+                let mut span = json!({
+                    "traceId":trace_id, "spanId":span_id, "name":event.function.as_str(), "kind":1,
+                    "startTimeUnixNano":time.to_string(),
+                    "endTimeUnixNano":time.saturating_add(elapsed_ns).to_string(),
+                    "status":{"code":if status == "ok" { 0 } else { 2 }},
+                    "attributes":[id, attribute("was.status", status),
+                        {"key":"was.execution_ns","value":{"intValue":execution_ns.to_string()}},
+                        {"key":"was.deadline_missed","value":{"boolValue":deadline_missed}}]
+                });
+                if let Some(parent) = parent {
+                    span["parentSpanId"] = Value::String(format!("{parent:016x}"));
+                }
+                span
+            }
             Kind::Log(level) => json!({
                 "traceId":trace_id, "spanId":span_id, "timeUnixNano":time.to_string(),
                 "severityText":level,

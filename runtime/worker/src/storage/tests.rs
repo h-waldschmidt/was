@@ -140,7 +140,7 @@ fn polling_never_waits_for_sql_or_exposes_uncommitted_work() -> Result<()> {
             &queue,
             Job {
                 release: Instant::now(),
-                trace_id: None,
+                trace: None,
                 input: Payload::I32(42),
                 reply: tokio::sync::oneshot::channel().0,
             },
@@ -224,7 +224,7 @@ fn queue_timeout_is_terminal_after_restart() -> Result<()> {
                 &queue,
                 Job {
                     release: std::time::Instant::now(),
-                    trace_id: None,
+                    trace: None,
                     input: Payload::I32(42),
                     reply: tokio::sync::oneshot::channel().0,
                 },
@@ -335,7 +335,7 @@ fn full_job_journal_rejects_before_dispatch_and_recovers_lost_results() -> Resul
                 &queue,
                 Job {
                     release: Instant::now(),
-                    trace_id: None,
+                    trace: None,
                     input: Payload::Bytes("{}".into(), crate::Encoding::Json),
                     reply: tokio::sync::oneshot::channel().0,
                 },

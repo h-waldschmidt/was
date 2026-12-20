@@ -96,7 +96,7 @@ pub struct InvokeResult {
 
 pub struct Job {
     pub release: Instant,
-    pub trace_id: Option<[u8; 32]>,
+    pub trace: Option<crate::TraceContext>,
     pub input: Payload,
     pub reply: oneshot::Sender<InvokeResult>,
 }
@@ -148,7 +148,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Worker {
     fn dispatch(&mut self, job: Job) {
-        let out = self.execute(job.release, job.input, job.trace_id);
+        let out = self.execute(job.release, job.input, job.trace);
         let _ = job.reply.send(out);
         self.replenish();
     }
@@ -163,9 +163,10 @@ impl Worker {
         &mut self,
         release: Instant,
         input: Payload,
-        trace_id: Option<[u8; 32]>,
+        trace: Option<crate::TraceContext>,
     ) -> InvokeResult {
         let id = NEXT_ID.fetch_add(1, Relaxed);
+        let trace_id = trace.map(|ctx| ctx.id);
         let start = Instant::now();
         // Check before entering the guest. The release time is local to this
         // queue, including for stages and durable jobs after admission commit.
@@ -193,7 +194,7 @@ impl Worker {
             status,
             output: output_i32,
         };
-        self.stats.record(sample);
+        self.stats.record(sample, trace.map(|ctx| ctx.parent));
         InvokeResult {
             sample,
             output_bytes,
@@ -440,7 +441,7 @@ mod tests {
                 .unwrap()
                 .send(Job {
                     release: Instant::now() - Duration::from_secs(age),
-                    trace_id: None,
+                    trace: None,
                     input: Payload::I32(value),
                     reply,
                 })
@@ -499,7 +500,7 @@ mod tests {
             let (tx, rx) = oneshot::channel();
             q.send(Job {
                 release: Instant::now(),
-                trace_id: None,
+                trace: None,
                 input: Payload::I32(i),
                 reply: tx,
             })

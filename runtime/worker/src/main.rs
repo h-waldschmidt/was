@@ -102,9 +102,19 @@ struct Trace<'a> {
     trace_id: Option<String>,
 }
 
-/// Extracts the 32-hex trace-id from a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
-fn extract_trace_id(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get("traceparent")?.to_str().ok()?;
+/// Validated W3C context carried through admission without a heap allocation.
+#[derive(Clone, Copy)]
+pub(crate) struct TraceContext {
+    id: [u8; 32],
+    parent: std::num::NonZeroU64,
+}
+
+fn extract_trace(headers: &HeaderMap) -> Option<TraceContext> {
+    let mut values = headers.get_all("traceparent").iter();
+    let raw = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
     let mut parts = raw.split('-');
     let ver = parts.next()?;
     let trace_id = parts.next()?;
@@ -116,21 +126,19 @@ fn extract_trace_id(headers: &HeaderMap) -> Option<String> {
         || span_id.len() != 16
         || flags.len() != 2
         || !trace_id.bytes().all(|b| b.is_ascii_hexdigit())
-        || !span_id.bytes().all(|b| b.is_ascii_hexdigit())
         || !flags.bytes().all(|b| b.is_ascii_hexdigit())
         || trace_id.bytes().all(|b| b == b'0')
-        || span_id.bytes().all(|b| b == b'0')
+        || !span_id.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return None;
     }
-    Some(trace_id.to_ascii_lowercase())
+    let mut id: [u8; 32] = trace_id.as_bytes().try_into().ok()?;
+    id.make_ascii_lowercase();
+    let parent = std::num::NonZeroU64::new(u64::from_str_radix(span_id, 16).ok()?)?;
+    Some(TraceContext { id, parent })
 }
 
 type Error = (StatusCode, &'static str);
-
-fn trace_bytes(trace_id: &Option<String>) -> Option<[u8; 32]> {
-    trace_id.as_ref()?.as_bytes().try_into().ok()
-}
 
 fn trace_string(id: Option<[u8; 32]>) -> Option<String> {
     id.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
@@ -193,7 +201,8 @@ async fn run_pipeline(
             ));
         }
     };
-    let trace_id = extract_trace_id(&headers);
+    let trace = extract_trace(&headers);
+    let trace_id = trace_string(trace.map(|ctx| ctx.id));
     // Resolve and validate all steps up front before enqueuing work.
     let resolved: Vec<(String, Arc<Function>)> = {
         let guard = node
@@ -232,7 +241,7 @@ async fn run_pipeline(
         if queue
             .try_send(Job {
                 release: Instant::now(),
-                trace_id: trace_bytes(&trace_id),
+                trace,
                 input: current,
                 reply,
             })
@@ -473,7 +482,8 @@ async fn dispatch(
     pin: Option<artifact::Pin<'_>>,
 ) -> Result<axum::response::Response, Error> {
     let raw = matches!(input, Input::Raw(_));
-    let trace_id = extract_trace_id(&headers);
+    let trace = extract_trace(&headers);
+    let trace_id = trace_string(trace.map(|ctx| ctx.id));
     let function = {
         let guard = node
             .functions
@@ -502,7 +512,7 @@ async fn dispatch(
     if queue
         .try_send(Job {
             release: Instant::now(),
-            trace_id: trace_bytes(&trace_id),
+            trace,
             input: payload,
             reply,
         })
@@ -1086,13 +1096,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trace_context_keeps_the_parent_and_rejects_ambiguous_values() {
+        let mut headers = HeaderMap::new();
+        let raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-000000000000000a-01";
+        headers.insert("traceparent", raw.parse().unwrap());
+        let trace = extract_trace(&headers).unwrap();
+        assert_eq!(trace.parent.get(), 10);
+        assert_eq!(&trace.id, b"4bf92f3577b34da6a3ce929d0e0e4736");
+        headers.append("traceparent", raw.parse().unwrap());
+        assert!(extract_trace(&headers).is_none());
+        for invalid in ["0000000000000000", "+00000000000000a", "0123456789abcdeg"] {
+            let bad = raw.replace("000000000000000a", invalid);
+            headers.insert("traceparent", bad.parse().unwrap());
+            assert!(extract_trace(&headers).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn full_queue_rejects_without_waiting() {
         let (tx, _rx) = crossbeam_channel::bounded(1);
         let (reply, _) = oneshot::channel();
         tx.try_send(Job {
             input: Payload::I32(0),
-            trace_id: None,
+            trace: None,
             release: Instant::now(),
             reply,
         })

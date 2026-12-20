@@ -31,7 +31,8 @@ Each worker process sets `service.name` to `was-node`, `service.namespace` to th
 
 * A span covers queue release through execution completion, including queue expiry or a guest failure. The span name is the function. Attributes include status, execution duration in nanoseconds and the deadline flag. Each executed pipeline stage, asynchronous invocation and periodic tick has its own span. Requests rejected before admission produce no execution span.
 * Guest logs include level, function, invocation ID and time. `WAS_GUEST_LOG_LEVEL` filters them. The body is always `[redacted]`. The queue excludes guest text, inputs, outputs, credentials and environment values. Local JSON logging can still include full guest messages and the trace ring can include outputs.
-* A supplied trace ID is preserved. Without one, the exporter generates a correlation ID for the span and matching guest logs. Generated IDs stay local to export. The worker does not reconstruct the upstream parent span. Span timing uses monotonic worker timestamps anchored to wall time at startup. Compare elapsed times within a worker. Cross-host timing depends on clock synchronization.
+* A valid W3C `traceparent` supplies the trace ID and the upstream `parentSpanId` for direct calls, pipeline stages and asynchronous jobs. Each execution gets its own span ID. With no valid parent the exporter creates a root span and matching guest log IDs. Those generated IDs stay local to export.
+* Span timing uses monotonic worker timestamps anchored to wall time at startup. Compare elapsed times within a worker. Cross-host timing depends on clock synchronization.
 
 ## Outages and capacity
 

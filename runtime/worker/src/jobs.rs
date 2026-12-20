@@ -236,7 +236,7 @@ impl JobStore {
             reservation,
             job_id: id,
             invocation_id: None,
-            trace_id: trace_string(job.trace_id),
+            trace_id: trace_string(job.trace.map(|ctx| ctx.id)),
             node: node.to_string(),
             function: function.to_string(),
             status: "queued".into(),
@@ -376,7 +376,7 @@ mod tests {
         let submit = || {
             let job = Job {
                 release: Instant::now(),
-                trace_id: None,
+                trace: None,
                 input: Payload::I32(1),
                 reply: oneshot::channel().0,
             };
@@ -442,7 +442,7 @@ mod tests {
     fn job(input: Payload) -> Job {
         Job {
             release: Instant::now(),
-            trace_id: None,
+            trace: None,
             input,
             reply: oneshot::channel().0,
         }

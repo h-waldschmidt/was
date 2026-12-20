@@ -120,8 +120,11 @@ def guest_logs():
             check(ids == [str(call["id"])] * 2, ids)
             if worker == a:
                 check(log["traceId"] == traced["trace_id"], log)
+                check(len(span["parentSpanId"]) == 16 and int(span["parentSpanId"], 16) and
+                      span["parentSpanId"] != span["spanId"], span)
             else:
                 check(log["traceId"] != traced["trace_id"] and not untraced.get("trace_id"), log)
+                check("parentSpanId" not in span, span)
         c.stop(a)
         check("reading outside limits" in output.read_text(), "lost independent local logging")
     print("OTLP log redaction, trace and span correlation, local output and tenant separation passed")
