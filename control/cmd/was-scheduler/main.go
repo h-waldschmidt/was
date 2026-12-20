@@ -53,17 +53,18 @@ type node struct {
 }
 
 type config struct {
-	SPIFFE         *spiffeConfig `json:"spiffe"`
-	AllowAnonymous bool          `json:"allow_anonymous"`
-	Listen         string        `json:"listen"`
-	Nodes          []node        `json:"nodes"`
-	AuthToken      string        `json:"auth_token"`
-	AdminToken     string        `json:"admin_token"`
-	HeartbeatTTLMS int           `json:"heartbeat_ttl_ms"`
-	LeaseGraceMS   int           `json:"lease_grace_ms"`
-	TLSCert        string        `json:"tls_cert"`
-	TLSKey         string        `json:"tls_key"`
-	TLSClientCA    string        `json:"tls_client_ca"`
+	Operator       *operatorConfig `json:"operator"`
+	SPIFFE         *spiffeConfig   `json:"spiffe"`
+	AllowAnonymous bool            `json:"allow_anonymous"`
+	Listen         string          `json:"listen"`
+	Nodes          []node          `json:"nodes"`
+	AuthToken      string          `json:"auth_token"`
+	AdminToken     string          `json:"admin_token"`
+	HeartbeatTTLMS int             `json:"heartbeat_ttl_ms"`
+	LeaseGraceMS   int             `json:"lease_grace_ms"`
+	TLSCert        string          `json:"tls_cert"`
+	TLSKey         string          `json:"tls_key"`
+	TLSClientCA    string          `json:"tls_client_ca"`
 }
 
 func (c config) validate() error {
@@ -192,7 +193,13 @@ func runScheduler(configPath string) error {
 		adminToken = os.Getenv("WAS_ADMIN_TOKEN")
 	}
 	var allowed permissions
-	if c.SPIFFE != nil {
+	var operators *operatorPolicy
+	if c.Operator != nil {
+		operators, err = c.operatorPolicy(authToken, adminToken)
+		if err != nil {
+			return err
+		}
+	} else if c.SPIFFE != nil {
 		if authToken != "" || adminToken != "" {
 			return errors.New("SPIFFE cannot use bearer tokens")
 		}
@@ -271,6 +278,14 @@ func runScheduler(configPath string) error {
 		tlsCfg, err = auth.ServerTLS(c.TLSCert, c.TLSKey, c.TLSClientCA)
 		if err != nil {
 			return err
+		}
+		if operators != nil {
+			s.audit, err = openJournal(c.Operator.AuditDB, operatorTenant(c.Operator.Tenant))
+			if err != nil {
+				return err
+			}
+			defer s.audit.db.Close()
+			handler = s.operatorRoutes(operators)
 		}
 	}
 	listener, err := net.Listen("tcp", c.Listen)

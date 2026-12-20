@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/spiffe/go-spiffe/v2/spiffeid"
 )
 
 // Decisions and results are separate commits. A crash or failed result write
@@ -140,7 +139,7 @@ func journalDB(path string, access journalAccess) (*sql.DB, error) {
 	return db, nil
 }
 
-func openJournal(path string, proxy spiffeid.ID) (*journal, error) {
+func openJournal(path string, proxy fmt.Stringer) (*journal, error) {
 	db, err := journalDB(path, journalProxy)
 	if err != nil {
 		return nil, err
