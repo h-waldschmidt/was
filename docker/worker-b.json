@@ -1,0 +1,13 @@
+{
+  "node": "b",
+  "allow_anonymous": true,
+  "listen": "worker-b:8082",
+  "functions": [
+    {"name": "inc", "module": "target/increment.wasm", "class": "rt", "deadline_us": 10000},
+    {"name": "square", "module": "target/square.wasm", "class": "best_effort", "concurrency": 2},
+    {"name": "simd", "module": "target/simd.wasm", "class": "best_effort"},
+    {"name": "upper", "module": "target/upper.wasm", "fuel": 3000000, "class": "best_effort", "concurrency": 2},
+    {"name": "spin", "module": "target/spin.wasm", "class": "best_effort"},
+    {"name": "tick", "module": "target/increment.wasm", "class": "rt", "period_us": 10000, "deadline_us": 5000, "input": 2}
+  ]
+}

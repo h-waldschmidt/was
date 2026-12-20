@@ -1,0 +1,28 @@
+# Each operator runs the CLI inside the selected worker's private IPC namespace.
+x-worker: &worker
+  build:
+    context: ..
+    target: tenant-test
+  command: ["/app/examples/tenant.json"]
+  network_mode: none
+  ipc: private
+  shm_size: 128m
+  read_only: true
+  tmpfs:
+    - /tmp/iceoryx2:rw,noexec,nosuid,nodev,size=16m,uid=10001,mode=0700
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  cpus: 1.0
+  mem_limit: 512m
+  memswap_limit: 512m
+  pids_limit: 128
+  healthcheck:
+    test: ["CMD", "target/was", "-node", "shm://worker", "health"]
+    interval: 10s
+    timeout: 3s
+    start_period: 10s
+    retries: 3
+
+services:
+  tenant-a: *worker
+  tenant-b: *worker

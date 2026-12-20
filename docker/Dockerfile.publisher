@@ -1,0 +1,6 @@
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends python3-zmq \
+    && rm -rf /var/lib/apt/lists/*
+USER 10001
+COPY publisher.py /publisher.py
+ENTRYPOINT ["python3", "/publisher.py"]

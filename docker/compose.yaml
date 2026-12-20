@@ -1,0 +1,64 @@
+services:
+  worker-a:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["/app/docker/worker-a.json"]
+    volumes:
+      - ./worker-a.json:/app/docker/worker-a.json:ro
+      - iox2-a:/tmp/iceoryx2
+    shm_size: 256m
+    ipc: shareable
+
+  worker-b:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["/app/docker/worker-b.json"]
+    volumes:
+      - ./worker-b.json:/app/docker/worker-b.json:ro
+    shm_size: 256m
+    ipc: shareable
+
+  scheduler:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    entrypoint: ["/app/target/was-scheduler"]
+    command: ["/app/docker/scheduler.json"]
+    volumes:
+      - ./scheduler.json:/app/docker/scheduler.json:ro
+    shm_size: 128m
+    depends_on:
+      - worker-a
+      - worker-b
+
+  cli:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    entrypoint: ["/app/target/was"]
+    profiles: ["tools"]
+
+  shm-client: &local-client
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    entrypoint: ["/app/target/was"]
+    profiles: ["tools"]
+    volumes:
+      - iox2-a:/tmp/iceoryx2
+    ipc: service:worker-a
+    depends_on:
+      - worker-a
+
+  connector:
+    <<: *local-client
+    entrypoint: ["/app/target/was-connector"]
+    command: ["-function", "upper"]
+
+volumes:
+  iox2-a:
+networks:
+  default:
+    internal: true
