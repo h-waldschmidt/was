@@ -24,8 +24,12 @@ func TestRequestFrameBoundaries(t *testing.T) {
 	if err != nil || !bytes.Equal(frame, want) || &frame[0] != &buf[0] {
 		t.Fatal("request did not fit in the borrowed frame", err)
 	}
-	req.Header.Del("Traceparent")
 	req.Body = http.NoBody
+	req.Header.Add("Traceparent", "ab-cd")
+	if next, err := requestFrame(req, buf); err != nil || string(next) != "POST /raw/f?x=y\n" {
+		t.Fatal("duplicate parent reached the worker", err)
+	}
+	req.Header.Del("Traceparent")
 	if next, err := requestFrame(req, buf); err != nil || string(next) != "POST /raw/f?x=y\n" {
 		t.Fatal("frame retained data from the previous call", err)
 	}
