@@ -766,3 +766,530 @@ impl CoreInstance {
         call_res
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(source: &str) -> wasmtime::Result<Guest> {
+        Guest::load(&engine()?, &wat::parse_str(source)?, 1000)
+    }
+
+    #[test]
+    fn guest_imports_bound_memory_and_reset_log_budget() {
+        let mut guest = load(
+            r#"(module
+            (import "was" "log" (func $log (param i32 i32) (result i32)))
+            (import "was" "invocation_id" (func $id (result i64)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "x")
+            (func (export "run") (param i32) (result i32)
+              (if (i32.eq (local.get 0) (i32.const 1)) (then
+                (drop (call $log (i32.const 0) (i32.const 1)))
+                (drop (call $log (i32.const 0) (i32.const 1)))
+                (drop (call $log (i32.const 0) (i32.const 1)))
+                (drop (call $log (i32.const 0) (i32.const 1)))))
+              local.get 0 i32.const 1 call $log
+              call $id i32.wrap_i64 i32.add))"#,
+        )
+        .unwrap();
+        let logger =
+            Arc::new(crate::logger::AsyncLogger::with_writer(std::io::sink(), 16).unwrap());
+        guest.attach_logger(&logger, "a", "log");
+        guest.begin_call(10, None);
+        assert_eq!(guest.invoke(65536).unwrap(), 9);
+        assert_eq!(guest.invoke(0).unwrap(), 11);
+        assert_eq!(guest.invoke(1).unwrap(), 10);
+        guest.begin_call(20, None);
+        assert_eq!(guest.invoke(0).unwrap(), 21);
+    }
+
+    #[test]
+    fn trace_import_bounds_writes_and_refreshes_reused_instances() {
+        let mut guest = load(
+            r#"(module
+            (import "was" "trace_id" (func $trace (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "run") (param $ptr i32) (result i32)
+              (if (i32.eq (local.get $ptr) (i32.const 1))
+                (then (return (call $trace (i32.const 0) (i32.const 31)))))
+              (if (i32.eq (local.get $ptr) (i32.const 2))
+                (then (return (i32.load8_u (i32.const 65535)))))
+              (call $trace (local.get $ptr) (i32.const 32))))"#,
+        )
+        .unwrap();
+        guest.stateful = true;
+        guest.begin_call(1, Some([b'a'; 32]));
+        assert_eq!(guest.invoke(-1).unwrap(), -1);
+        assert_eq!(guest.invoke(1).unwrap(), -1);
+        assert_eq!(guest.invoke(65505).unwrap(), -1);
+        assert_eq!(guest.invoke(2).unwrap(), 0);
+        assert_eq!(guest.invoke(65504).unwrap(), 32);
+        assert_eq!(guest.invoke(2).unwrap(), i32::from(b'a'));
+        guest.begin_call(2, None);
+        assert_eq!(guest.invoke(65504).unwrap(), 0);
+        guest.begin_call(3, Some([b'b'; 32]));
+        assert_eq!(guest.invoke(65504).unwrap(), 32);
+        assert_eq!(guest.invoke(2).unwrap(), i32::from(b'b'));
+    }
+
+    #[test]
+    fn log_levels_share_the_legacy_log_budget() {
+        let mut guest = load(
+            r#"(module
+            (import "was" "log_level" (func $level (param i32 i32 i32) (result i32)))
+            (import "was" "log" (func $log (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "x")
+            (func (export "run") (param $levelnum i32) (result i32)
+              (drop (call $log (i32.const 0) (i32.const 1)))
+              (drop (call $log (i32.const 0) (i32.const 1)))
+              (drop (call $log (i32.const 0) (i32.const 1)))
+              (drop (call $log (i32.const 0) (i32.const 1)))
+              (call $level (local.get $levelnum) (i32.const 0) (i32.const 1))))"#,
+        )
+        .unwrap();
+        let logger =
+            Arc::new(crate::logger::AsyncLogger::with_writer(std::io::sink(), 32).unwrap());
+        guest.attach_logger(&logger, "a", "log");
+        assert_eq!(guest.invoke(4).unwrap(), 0);
+        guest.log_target.as_mut().unwrap().min_level = 3;
+        assert_eq!(guest.invoke(1).unwrap(), 0);
+        assert_eq!(guest.invoke(3).unwrap(), 1);
+        assert_eq!(guest.invoke(4).unwrap(), 1);
+        assert_eq!(guest.invoke(5).unwrap(), -1);
+        assert_eq!(guest.invoke(-1).unwrap(), -1);
+        assert_eq!(logger.dropped(), 0);
+    }
+
+    #[test]
+    fn invalid_guest_metadata_fails_at_deploy_time() {
+        let invalid = wat::parse_str(r#"(module (@custom "was.schema" "{}"))"#).unwrap();
+        assert!(schema(&invalid).is_err());
+        assert!(
+            schema(&wat::parse_str("(module)").unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn failing_cleanup_is_a_trap() {
+        let mut guest = load(
+            r#"(module (memory (export "memory") 1)
+            (func (export "alloc") (param i32) (result i32) i32.const 16)
+            (func (export "run_bytes") (param i32 i32) (result i64) i64.const 0)
+            (func (export "dealloc") (param i32 i32) unreachable))"#,
+        )
+        .unwrap();
+        assert!(guest.invoke_bytes(b"x").is_err());
+    }
+
+    #[test]
+    fn fuel_resets_after_trap() {
+        let mut guest = load(
+            r#"(module (func (export "run") (param i32) (result i32)
+            local.get 0 if loop br 0 end end i32.const 42))"#,
+        )
+        .unwrap();
+        let err = guest.invoke(1).unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&wasmtime::Trap::OutOfFuel));
+        assert_eq!(guest.invoke(0).unwrap(), 42);
+    }
+
+    #[test]
+    fn writes_before_a_trap_are_discarded() {
+        let mut guest = load(
+            r#"(module (global $n (mut i32) (i32.const 0))
+            (func (export "run") (param i32) (result i32)
+            local.get 0 if i32.const 7 global.set $n unreachable end global.get $n))"#,
+        )
+        .unwrap();
+        assert_eq!(guest.invoke(0).unwrap(), 0);
+        assert!(guest.invoke(1).is_err());
+        assert_eq!(guest.invoke(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn core_resets_globals_memory_tables_and_growth() {
+        let eng = engine().unwrap();
+        let bytes = wat::parse_str(
+            r#"(module
+            (memory 1 2)
+            (data (i32.const 0) "\05")
+            (global $n (mut i32) (i32.const 3))
+            (table 1 2 funcref)
+            (func (export "run") (param $mode i32) (result i32)
+                (local $old i32)
+                (local.set $old
+                    (i32.add (i32.add (global.get $n) (i32.load (i32.const 0)))
+                             (i32.add (memory.size) (table.size))))
+                (global.set $n (i32.const 7))
+                (i32.store (i32.const 0) (i32.const 9))
+                (drop (memory.grow (i32.const 1)))
+                (drop (table.grow (ref.null func) (i32.const 1)))
+                (if (i32.eq (local.get $mode) (i32.const 1)) (then unreachable))
+                (if (i32.eq (local.get $mode) (i32.const 2)) (then (loop br 0)))
+                (local.get $old)))"#,
+        )
+        .unwrap();
+        for stateful in [false, true] {
+            let spec = serde_json::from_value(serde_json::json!({
+                "name":"probe","module":"x","class":"best_effort","stateful":stateful,"fuel":1000
+            }))
+            .unwrap();
+            let mut guests = prepare(&eng, &bytes, &spec).unwrap().executors;
+            let mut guest = guests.pop().unwrap();
+            let mut run = |mode| {
+                let result = guest.execute(1, None, crate::scheduler::Payload::I32(mode));
+                guest.replenish().unwrap();
+                result.map(|(n, _)| n.unwrap())
+            };
+            for _ in 0..160 {
+                assert_eq!(run(0).unwrap(), 10);
+                assert_eq!(run(0).unwrap(), if stateful { 20 } else { 10 });
+                assert_eq!(
+                    run(1).unwrap_err().downcast_ref(),
+                    Some(&wasmtime::Trap::UnreachableCodeReached)
+                );
+                assert_eq!(run(0).unwrap(), 10);
+                assert_eq!(
+                    run(2).unwrap_err().downcast_ref(),
+                    Some(&wasmtime::Trap::OutOfFuel)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn byte_calls_discard_state_on_guest_or_cleanup_failure() {
+        let mut guest = load(
+            r#"(module
+            (memory (export "memory") 1)
+            (func (export "alloc") (param i32) (result i32) i32.const 16)
+            (func (export "run_bytes") (param i32 i32) (result i64)
+                (i32.store8 (i32.const 1) (i32.load8_u (i32.const 0)))
+                (i32.store8 (i32.const 0) (i32.load8_u (i32.const 16)))
+                (if (i32.eq (i32.load8_u (i32.const 0)) (i32.const 2)) (then unreachable))
+                i64.const 4294967297)
+            (func (export "dealloc") (param i32 i32)
+                (if (i32.eq (i32.load8_u (i32.const 0)) (i32.const 3)) (then unreachable))))"#,
+        )
+        .unwrap();
+        for stateful in [false, true] {
+            guest.stateful = stateful;
+            for bad in [2, 3] {
+                assert_eq!(guest.invoke_bytes(&[1]).unwrap(), [0]);
+                assert_eq!(guest.invoke_bytes(&[1]).unwrap(), [u8::from(stateful)]);
+                assert!(guest.invoke_bytes(&[bad]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_bad_contracts() {
+        for source in [
+            r#"(module (func (export "run")))"#,
+            r#"(module (import "env" "run" (func (param i32) (result i32))) (export "run" (func 0)))"#,
+            r#"(module (memory 257) (func (export "run") (param i32) (result i32) local.get 0))"#,
+        ] {
+            assert!(load(source).is_err());
+        }
+    }
+
+    #[test]
+    fn pooling_allocator_handles_repeated_instantiation() {
+        let eng = engine().unwrap();
+        let wasm = wat::parse_str(
+            r#"(module (memory 1) (func (export "run") (param i32) (result i32)
+            local.get 0 i32.const 1 i32.add))"#,
+        )
+        .unwrap();
+        for i in 0..48 {
+            let mut g = Guest::load(&eng, &wasm, 1000).unwrap();
+            assert_eq!(g.invoke(i).unwrap(), i + 1);
+        }
+    }
+
+    #[test]
+    fn bytes_abi_transforms_payload() {
+        // Uppercases ASCII a-z in-place in linear memory.
+        let mut guest = load(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "alloc") (param $len i32) (result i32)
+                    i32.const 1024)
+                (func (export "dealloc") (param i32) (param i32))
+                (func (export "run_bytes") (param $ptr i32) (param $len i32) (result i64)
+                    (local $i i32)
+                    (local $b i32)
+                    (block $done
+                        (loop $loop
+                            (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+                            (local.set $b (i32.load8_u (i32.add (local.get $ptr) (local.get $i))))
+                            (if (i32.and (i32.ge_u (local.get $b) (i32.const 97))
+                                         (i32.le_u (local.get $b) (i32.const 122)))
+                                (then
+                                    (i32.store8 (i32.add (local.get $ptr) (local.get $i))
+                                                (i32.sub (local.get $b) (i32.const 32)))))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $loop)))
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len)))))"#,
+        )
+        .unwrap();
+        assert_eq!(guest.abi(), Abi::Bytes);
+        assert_eq!(
+            guest.invoke_bytes(b"hello world!").unwrap(),
+            b"HELLO WORLD!"
+        );
+        assert_eq!(guest.invoke_bytes(b"").unwrap(), b"");
+    }
+
+    #[test]
+    fn bytes_abi_rejects_out_of_bounds_output() {
+        let mut guest = load(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "run_bytes") (param i32) (param i32) (result i64)
+                    (i64.or (i64.shl (i64.const 65500) (i64.const 32)) (i64.const 100))))"#,
+        )
+        .unwrap();
+        assert!(guest.invoke_bytes(b"hi").is_err());
+    }
+
+    #[test]
+    fn bytes_abi_fuel_resets_after_trap() {
+        let mut guest = load(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "run_bytes") (param $ptr i32) (param $len i32) (result i64)
+                    (if (i32.and (i32.gt_u (local.get $len) (i32.const 0))
+                                 (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 120)))
+                        (then (loop $spin (br $spin))))
+                    (i64.or (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                            (i64.extend_i32_u (local.get $len)))))"#,
+        )
+        .unwrap();
+        assert!(guest.invoke_bytes(b"x").is_err());
+        assert_eq!(guest.invoke_bytes(b"ok").unwrap(), b"ok");
+    }
+
+    #[test]
+    fn epoch_interruption_stops_high_fuel_spin() {
+        let eng = engine().unwrap();
+        let wasm = wat::parse_str(
+            r#"(module (func (export "run") (param i32) (result i32)
+            local.get 0 if loop br 0 end end i32.const 9))"#,
+        )
+        .unwrap();
+        let mut guest = Guest::load(&eng, &wasm, 100_000_000).unwrap();
+        guest.set_max_wall(Duration::from_millis(30));
+        let start = std::time::Instant::now();
+        let err = guest.invoke(1).unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&wasmtime::Trap::Interrupt));
+        assert!(start.elapsed() < Duration::from_millis(500));
+        // The next call must be able to run after an epoch interrupt.
+        assert_eq!(guest.invoke(0).unwrap(), 9);
+    }
+
+    #[test]
+    fn env_capability_injects_config_and_denies_without_allowlist() {
+        let eng = engine().unwrap();
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "was" "env_get" (func $env_get (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "API_KEY")
+                (data (i32.const 16) "MISSING")
+                (func (export "run") (param $mode i32) (result i32)
+                    (if (result i32) (i32.eq (local.get $mode) (i32.const 0))
+                        (then (call $env_get (i32.const 0) (i32.const 7) (i32.const 64) (i32.const 32)))
+                        (else (if (result i32) (i32.eq (local.get $mode) (i32.const 1))
+                            (then (call $env_get (i32.const 16) (i32.const 7) (i32.const 64) (i32.const 32)))
+                            (else (call $env_get (i32.const 0) (i32.const 7) (i32.const 64) (i32.const 2))))))))"#,
+        )
+        .unwrap();
+        let module = compile(&eng, &wasm).unwrap();
+        let env = Arc::new(BTreeMap::from([("API_KEY".into(), "secret123".into())]));
+
+        // Default-deny: without "env" capability, instantiation fails.
+        assert!(Guest::instantiate_with_env(&eng, &module, 10_000, env.clone(), false).is_err());
+
+        // With "env" capability: returns 9 for API_KEY, -1 for MISSING, -2 for cap=2.
+        let mut g = Guest::instantiate_with_env(&eng, &module, 10_000, env, true).unwrap();
+        assert_eq!(g.invoke(0).unwrap(), 9);
+        assert_eq!(g.invoke(1).unwrap(), -1);
+        assert_eq!(g.invoke(2).unwrap(), -2);
+    }
+
+    #[test]
+    fn multi_tenant_isolation_env_fuel_trap_and_memory() {
+        let eng = engine().unwrap();
+        // Tenant A: reads SECRET_A, can trap or attempt oversized memory growth.
+        let wasm_a = wat::parse_str(
+            r#"(module
+                (import "was" "env_get" (func $env_get (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "SECRET_A")
+                (data (i32.const 16) "SECRET_B")
+                (func (export "run") (param $mode i32) (result i32)
+                    (if (result i32) (i32.eq (local.get $mode) (i32.const 0))
+                        (then (call $env_get (i32.const 0) (i32.const 8) (i32.const 64) (i32.const 32)))
+                        (else (if (result i32) (i32.eq (local.get $mode) (i32.const 1))
+                            (then (call $env_get (i32.const 16) (i32.const 8) (i32.const 64) (i32.const 32)))
+                            (else (if (result i32) (i32.eq (local.get $mode) (i32.const 2))
+                                (then (memory.grow (i32.const 512)))
+                                (else (if (result i32) (i32.eq (local.get $mode) (i32.const 4))
+                                    (then (i32.load8_u (i32.const 64)))
+                                    (else (loop $spin (br $spin)) (i32.const 0)))))))))))"#,
+        )
+        .unwrap();
+        let mod_a = compile(&eng, &wasm_a).unwrap();
+        let env_a = Arc::new(BTreeMap::from([("SECRET_A".into(), "alpha".into())]));
+        let env_b = Arc::new(BTreeMap::from([("SECRET_B".into(), "bravo123".into())]));
+
+        let mut tenant_a = Guest::instantiate_with_env(&eng, &mod_a, 5_000, env_a, true).unwrap();
+        let mut tenant_b = Guest::instantiate_with_env(&eng, &mod_a, 5_000, env_b, true).unwrap();
+
+        // Exercise isolation between two explicitly stateful tenants.
+        tenant_a.stateful = true;
+        tenant_b.stateful = true;
+        // Tenant A sees SECRET_A (len 5, writes 'a'=97 at mem[64]) and cannot see Tenant B's SECRET_B (-1).
+        assert_eq!(tenant_a.invoke(0).unwrap(), 5);
+        assert_eq!(tenant_a.invoke(4).unwrap(), i32::from(b'a'));
+        assert_eq!(tenant_a.invoke(1).unwrap(), -1);
+        // Tenant B's linear memory at offset 64 is still 0 (isolated from Tenant A), and sees SECRET_B (len 8).
+        assert_eq!(tenant_b.invoke(4).unwrap(), 0);
+        assert_eq!(tenant_b.invoke(0).unwrap(), -1);
+        assert_eq!(tenant_b.invoke(1).unwrap(), 8);
+        assert_eq!(tenant_b.invoke(4).unwrap(), i32::from(b'b'));
+
+        // Tenant A tries to grow beyond 16 MiB (returns -1) and exhausts fuel (OutOfFuel trap).
+        assert_eq!(tenant_a.invoke(2).unwrap(), -1);
+        let err = tenant_a.invoke(3).unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&wasmtime::Trap::OutOfFuel));
+
+        // Tenant B remains completely unaffected.
+        assert_eq!(tenant_b.invoke(1).unwrap(), 8);
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn aot_cache_miss_hit_corruption_and_world_writable_guard() {
+        let engine = engine().unwrap();
+        let bytes = wat::parse_str(
+            r#"(module (func (export "run") (param i32) (result i32)
+                local.get 0 i32.const 1 i32.add))"#,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("was-aot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // 1. Cache miss compiles and writes .cwasm file.
+        let m1 = compile_with_cache_dir(&engine, &bytes, &dir).unwrap();
+        assert_eq!(
+            Guest::instantiate(&engine, &m1, 1000)
+                .unwrap()
+                .invoke(41)
+                .unwrap(),
+            42
+        );
+        let cwasm_path = dir.join(format!(
+            "{}-{}-{}-{}.cwasm",
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            engine_compat_hex(&engine),
+            sha256_hex(&bytes)
+        ));
+        assert!(cwasm_path.is_file(), "expected .cwasm file on cache miss");
+
+        // 2. Cache hit deserializes and executes identically.
+        let m2 = compile_with_cache_dir(&engine, &bytes, &dir).unwrap();
+        assert_eq!(
+            Guest::instantiate(&engine, &m2, 1000)
+                .unwrap()
+                .invoke(99)
+                .unwrap(),
+            100
+        );
+
+        // 3. Corrupted .cwasm safely falls back to fresh compilation and repairs cache.
+        std::fs::write(&cwasm_path, b"corrupted-cwasm").unwrap();
+        let m3 = compile_with_cache_dir(&engine, &bytes, &dir).unwrap();
+        assert_eq!(
+            Guest::instantiate(&engine, &m3, 1000)
+                .unwrap()
+                .invoke(7)
+                .unwrap(),
+            8
+        );
+        assert!(std::fs::metadata(&cwasm_path).unwrap().len() > 15);
+
+        // 4. Group-writable (0o770) and world-writable (0o777) cache directories are refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in [0o770, 0o777] {
+                std::fs::remove_file(&cwasm_path).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+                let m4 = compile_with_cache_dir(&engine, &bytes, &dir).unwrap();
+                assert_eq!(
+                    Guest::instantiate(&engine, &m4, 1000)
+                        .unwrap()
+                        .invoke(1)
+                        .unwrap(),
+                    2
+                );
+                assert!(!cwasm_path.exists(), "must not write to mode {mode:o} dir");
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                let _ = compile_with_cache_dir(&engine, &bytes, &dir).unwrap();
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    #[test]
+    fn full_pool_can_stage_one_maximum_size_replacement() {
+        let engine = engine().unwrap();
+        let bytes = wat::parse_str(
+            r#"(module (memory 1) (table 1 funcref)
+            (func (export "run") (param i32) (result i32) local.get 0))"#,
+        )
+        .unwrap();
+        let module = compile(&engine, &bytes).unwrap();
+        let _instances: Vec<_> = (0..crate::MAX_POOL_SLOTS + crate::scheduler::MAX_CONCURRENCY)
+            .map(|_| Guest::instantiate(&engine, &module, 1000).unwrap())
+            .collect();
+    }
+}
