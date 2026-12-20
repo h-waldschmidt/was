@@ -4,21 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"was/control/internal/local"
 )
 
 type journal struct {
 	db    *sql.DB
-	proxy spiffeid.ID
+	proxy fmt.Stringer
 }
 
-func (j *journal) decide(r *http.Request, caller spiffeid.ID, op action, allowed bool) (int64, error) {
+func (j *journal) decide(r *http.Request, caller fmt.Stringer, op action, allowed bool) (int64, error) {
 	worker, name := r.PathValue("worker"), r.PathValue("name")
 	if !local.Valid("shm://" + worker) {
 		worker = ""
@@ -81,7 +81,7 @@ func auditReference(id int64, op action) string {
 	return reference
 }
 
-func (s *scheduler) auditedRequest(w http.ResponseWriter, r *http.Request, caller spiffeid.ID, op action, allowed bool) {
+func (s *scheduler) auditedRequest(w http.ResponseWriter, r *http.Request, caller fmt.Stringer, op action, allowed bool) {
 	if s.audit == nil {
 		if !allowed {
 			http.Error(w, "operation forbidden", 403)
