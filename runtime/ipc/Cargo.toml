@@ -1,0 +1,10 @@
+[package]
+name = "was-ipc"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+iceoryx2 = "=0.10.1"
