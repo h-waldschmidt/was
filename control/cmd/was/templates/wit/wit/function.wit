@@ -1,0 +1,10 @@
+package was:example@0.1.0;
+
+world function {
+    record pair {
+        left: s32,
+        right: s32,
+    }
+
+    export add: func(input: pair) -> s64;
+}
