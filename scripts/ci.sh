@@ -2,6 +2,14 @@
 # From the repository root, run bash scripts/ci.sh [path-to-base-checkout].
 set -euo pipefail
 
+# Direct Python checks start workers too. Keep them out of deployment logs,
+# collectors, native caches and credential stores.
+for key in "${!WAS_@}" "${!SPIFFE_@}"; do
+    unset "$key"
+done
+unset CARGO_BUILD_TARGET
+export CARGO_TARGET_DIR=target
+
 os=$(uname -s)
 if [[ $os != Linux && $os != Darwin ]]; then
     echo "CI requires Linux or macOS" >&2
