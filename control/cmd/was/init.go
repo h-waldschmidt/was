@@ -262,7 +262,13 @@ func dealloc(_ *byte, _ uint32) {}
 func main() {}
 `
 	}
+	flags := ""
+	if abi == "bytes" {
+		// The uppercase loop must be able to process the full 64 KiB input.
+		flags = "-fuel 3000000 "
+	}
 	makefile := fmt.Sprintf(`WASM := %s.wasm
+WAS ?= was
 
 .PHONY: build deploy clean
 
@@ -270,11 +276,11 @@ build:
 	tinygo build -target=wasm-unknown -no-debug -o $(WASM) .
 
 deploy: build
-	was deploy %s $(WASM)
+	$(WAS) %sdeploy %s $(WASM)
 
 clean:
 	rm -f $(WASM)
-`, name, name)
+`, name, flags, name)
 	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(goMod), 0o644); err != nil {
 		return err
 	}

@@ -109,6 +109,10 @@ brokers: build
 test-delivery: build
 	python3 tests/broker_delivery.py
 
+.PHONY: test-tinygo
+test-tinygo: build
+	python3 tests/tinygo.py
+
 .PHONY: telemetry memory test-otlp perf-otlp
 test-otlp: build telemetry
 	python3 tests/otlp.py
