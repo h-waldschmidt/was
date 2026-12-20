@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26-bookworm AS go-toolchain
+FROM golang:1.27.5-bookworm AS go-toolchain
 FROM rust:1-bookworm AS build-env
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

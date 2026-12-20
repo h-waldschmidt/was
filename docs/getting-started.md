@@ -2,7 +2,7 @@
 
 ## Build tools
 
-Use stable Rust with Cargo, Go 1.26 or later with cgo, a native C compiler, Make, CMake, Python 3.9+, Bash, jq, and Clang with the wasm32 backend and wasm-ld. The C++ examples are freestanding.
+Use stable Rust with Cargo, Go 1.27.5 with cgo, a native C compiler, Make, CMake, Python 3.9+, Bash, jq, and Clang with the wasm32 backend and wasm-ld. The C++ examples are freestanding. The Go module also supports patched Go 1.26 releases starting at 1.26.12.
 
 On Ubuntu, install the native dependencies with `sudo apt install build-essential cmake clang lld jq`. On macOS, install the command line developer tools and run
 
