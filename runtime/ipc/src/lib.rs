@@ -571,3 +571,282 @@ unsafe extern "C" fn was_reply(
         let _ = request.respond(status, rejected, bytes);
     }));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // The shutdown flag is process-wide. Do not race a receive test with it.
+    static STOP_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn service_name_prefix_is_valid() {
+        assert!(service_name("worker-a").is_ok());
+        assert!(service_name("node_1.2").is_ok());
+    }
+
+    #[test]
+    fn duplicate_listener_reports_the_failing_endpoint() -> Result<(), Error> {
+        let name = format!("duplicate-{}", std::process::id());
+        let _first = Listener::bind(&name)?;
+        let message = Listener::bind(&name)
+            .err()
+            .expect("second server")
+            .to_string();
+        assert!(message.contains(&format!("shm://{name}")), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_clients_release_services_after_last_close() -> Result<(), Error> {
+        let name = format!("pool-test-{}", std::process::id());
+        let _server = Listener::bind(&name)?;
+        let first = connect(&name)?;
+        let weak = Arc::downgrade(&first._endpoint);
+        let clients = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| connect(&name).expect("attach client")))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for client in &clients {
+            assert!(Arc::ptr_eq(&first._endpoint, &client._endpoint));
+            assert_ne!(first.client.id(), client.client.id());
+        }
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        drop(clients);
+        assert!(weak.upgrade().is_none());
+        let _fresh = connect(&name)?;
+        Ok(())
+    }
+
+    #[test]
+    fn response_only_wakes_originating_client() -> Result<(), Error> {
+        let name = format!("reply-test-{}", std::process::id());
+        let server = Listener::bind(&name)?;
+        let idle = connect(&name)?;
+        let client = connect(&name)?;
+        let pending = client
+            .client
+            .loan_slice_uninit(1)?
+            .write_from_slice(b"x")
+            .send()?;
+        client.requests.notify()?;
+        let timeout = Duration::from_secs(1);
+        assert!(server.requests.timed_wait(|_| {}, timeout)? > 0);
+        let token = server.reader.receive()?.expect("request");
+        Request(token, server.replies.clone()).respond(200, false, b"ok")?;
+        assert!(client.replies.timed_wait(|_| {}, timeout)? > 0);
+        assert_eq!(idle.replies.try_wait(|_| {})?, 0);
+        assert_eq!(
+            pending.receive()?.expect("reply").payload(),
+            &[200, 0, 0, b'o', b'k']
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_request_wins_over_idle_work_without_a_notification() -> Result<(), Error> {
+        let _guard = STOP_TEST.lock().unwrap();
+        let name = format!("spin-test-{}", std::process::id());
+        let server = Listener::bind(&name)?;
+        let client = connect(&name)?;
+        let pending = client
+            .client
+            .loan_slice_uninit(1)?
+            .write_from_slice(b"x")
+            .send()?;
+        // Intentionally skip notify. An arrival between the spin and park
+        // must also be discovered by the queue check in wait_request.
+        let request = match server.spin(|| panic!("polled idle work ahead of an arrival")) {
+            Some(request) => request,
+            None => server.wait_request()?.expect("queued request"),
+        };
+        assert_eq!(request.bytes(), b"x");
+        request.respond(200, false, b"ok")?;
+        assert!(pending.receive()?.is_some());
+        drop(pending);
+        let _second = client
+            .client
+            .loan_slice_uninit(1)?
+            .write_from_slice(b"y")
+            .send()?;
+        assert_eq!(
+            server.wait_request()?.expect("request before park").bytes(),
+            b"y"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_drains_dispatched_call_even_if_reply_notification_is_lost() -> Result<(), Error> {
+        let _guard = STOP_TEST.lock().unwrap();
+        let name = format!("drain-test-{}", std::process::id());
+        let server = Listener::bind(&name)?;
+        let client = connect(&name)?;
+        let pending = client
+            .client
+            .loan_slice_uninit(1)?
+            .write_from_slice(b"x")
+            .send()?;
+        let token = server.reader.receive()?.expect("dispatched request");
+        let mut reply = token.loan_slice_uninit(3)?;
+        *reply.user_header_mut() = token.origin().value().to_le_bytes();
+        let reply = reply.write_from_slice(&[200, 0, 0]);
+        request_stop();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(1));
+                reply.send().unwrap();
+                drop(token);
+            });
+            client.wait_reply::<false>(
+                &pending,
+                Instant::now(),
+                Duration::from_secs(1),
+                &mut CallTiming::default(),
+            )
+        });
+        STOP.store(false, Ordering::Relaxed);
+        assert_eq!(result.unwrap().payload(), &[200, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_client_cannot_answer_a_new_client() -> Result<(), Error> {
+        let _guard = STOP_TEST.lock().unwrap();
+        let name = format!("retire-test-{}", std::process::id());
+        let server = Listener::bind(&name)?;
+        let old = connect(&name)?;
+        let pending = old
+            .client
+            .loan_slice_uninit(1)?
+            .write_from_slice(b"a")
+            .send()?;
+        let late = server.wait_request()?.expect("first request");
+        drop(pending);
+        drop(old);
+        let new = connect(&name)?;
+        let pending = new
+            .client
+            .loan_slice_uninit(1)?
+            .write_from_slice(b"b")
+            .send()?;
+        let current = server.wait_request()?.expect("new request");
+        let _ = late.respond(200, false, b"stale");
+        let _ = current.respond(200, false, b"fresh");
+        // When an abandoned server token closes the replacement channel,
+        // report an unknown outcome. Never expose the previous caller's data.
+        match new.wait_reply::<false>(
+            &pending,
+            Instant::now(),
+            Duration::from_secs(1),
+            &mut CallTiming::default(),
+        ) {
+            Ok(reply) => assert_eq!(reply.payload(), b"\xc8\0\0fresh"),
+            Err(err) => assert_eq!(err, CallError::Unknown),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn measured_exchange_preserves_response_and_accounts_for_waits() -> Result<(), Error> {
+        let _guard = STOP_TEST.lock().unwrap();
+        let name = format!("measured-test-{}", std::process::id());
+        let server = Listener::bind(&name)?;
+        let client = connect(&name)?;
+        let mut out = [b'x'; 8];
+        let mut stats = CallTiming::default();
+        let status = std::thread::scope(|scope| {
+            // Keep the server port alive until the client has consumed its
+            // response. Disconnects have separate unknown-outcome coverage.
+            scope.spawn(|| {
+                let request = server.next_request().unwrap().unwrap();
+                assert_eq!(request.bytes(), b"x");
+                request.respond(200, false, b"y").unwrap();
+            });
+            // SAFETY: the exclusively owned frame outlives the exchange
+            // and the timing record does not overlap it.
+            let frame = out.as_mut_ptr();
+            unsafe {
+                was_exchange(
+                    &client,
+                    frame,
+                    1,
+                    frame,
+                    out.len(),
+                    2_000_000_000,
+                    &mut stats,
+                )
+            }
+        });
+        assert_eq!(status, 4);
+        assert_eq!(&out[..4], &[200, 0, 0, b'y']);
+        assert!(stats.send_ns + stats.wait_ns > 0);
+        assert!(stats.parked_ns <= stats.wait_ns);
+        assert!(stats.empty_wakes <= stats.parks);
+        Ok(())
+    }
+
+    #[test]
+    fn non_delivery_preserves_in_place_request() -> Result<(), Error> {
+        let name = format!("retry-frame-{}", std::process::id());
+        let server = Listener::bind(&name)?;
+        let client = connect(&name)?;
+        drop(server);
+        let mut frame = *b"POST /raw/f\nabc";
+        let original = frame;
+        let p = frame.as_mut_ptr();
+        // SAFETY: the frame is exclusively owned for the synchronous call.
+        let result = unsafe {
+            was_exchange(
+                &client,
+                p,
+                frame.len(),
+                p,
+                frame.len(),
+                100_000_000,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, -1);
+        assert_eq!(frame, original);
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_is_distinct_from_non_delivery() -> Result<(), Error> {
+        let name = format!("timeout-test-{}", std::process::id());
+        let server = Listener::bind(&name)?;
+        let client = connect(&name)?;
+        let mut out = [0; 8];
+        // SAFETY: the live client and nonoverlapping buffers outlive this call.
+        let status = unsafe {
+            was_exchange(
+                &client,
+                b"x".as_ptr(),
+                1,
+                out.as_mut_ptr(),
+                out.len(),
+                0,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, -3);
+        drop(server);
+        Ok(())
+    }
+
+    #[test]
+    fn stop_flag_transitions() {
+        let _guard = STOP_TEST.lock().unwrap();
+        STOP.store(false, Ordering::Relaxed);
+        assert!(!is_stopped());
+        request_stop();
+        assert!(is_stopped());
+        STOP.store(false, Ordering::Relaxed);
+    }
+}
