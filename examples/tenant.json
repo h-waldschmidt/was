@@ -1,0 +1,6 @@
+{
+  "node": "worker",
+  "functions": [
+    {"name": "inc", "module": "target/increment.wasm", "class": "best_effort"}
+  ]
+}
