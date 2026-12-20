@@ -65,7 +65,7 @@ def exercise(args, cluster):
                                                 cwd="control", env=env, timeout=90))
     keys, journal = path / "keys.json", path / "audit.db"
     keys.write_text(json.dumps(secrets.pop("jwks")))
-    address = cluster.start("operator", json.loads(Path("examples/b.json").read_text()), env)
+    address = cluster.start("backend", json.loads(Path("examples/b.json").read_text()), env)
     worker = address[6:]
     settings = dict(tenant="east", issuer="https://login.example.org/team", client_id="console",
                     jwks_file=str(keys), audit_db=str(journal),
