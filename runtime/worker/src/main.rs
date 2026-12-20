@@ -717,6 +717,325 @@ fn install_signal_handlers() {
     }
 }
 
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    install_signal_handlers();
+    network::check_fd_budget();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let path =
+        match args.as_slice() {
+            [config] => config,
+            [command, src, dst] if command == "backup" || command == "restore" => {
+                storage::snapshot(src.as_ref(), dst.as_ref(), command == "restore")?;
+                return Ok(());
+            }
+            _ => return Err(
+                "usage: was-node CONFIG.json | backup STATE_DIR OUT_FILE | restore BACKUP NEW_DIR"
+                    .into(),
+            ),
+        };
+    let config: Config = serde_json::from_slice(&fs::read(path)?)?;
+    if !scheduler::valid_name(&config.node) || config.functions.len() > MAX_FUNCTIONS {
+        return Err("invalid node ID or function count (0..=32)".into());
+    }
+    let tls = network::server_tls(
+        config.tls_cert.as_deref(),
+        config.tls_key.as_deref(),
+        config.tls_client_ca.as_deref(),
+    )
+    .map_err(|e| format!("worker TLS: {e}"))?;
+    if tls.is_some() && config.listen.is_none() {
+        return Err("server TLS requires a remote listener".into());
+    }
+    let auth_token = config.auth_token.filter(|s| !s.is_empty()).or_else(|| {
+        std::env::var("WAS_AUTH_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    let admin_token = config.admin_token.filter(|s| !s.is_empty()).or_else(|| {
+        std::env::var("WAS_ADMIN_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    let auth = AuthConfig {
+        data_token: auth_token,
+        admin_token,
+    };
+    if config.listen.is_some() {
+        auth.validate(tls.is_some(), config.allow_anonymous)?;
+    }
+    let mut sched_targets = Vec::new();
+    let mut seen_scheds = HashSet::new();
+    if let Some(s) = config.scheduler.filter(|s| !s.is_empty())
+        && seen_scheds.insert(s.clone())
+    {
+        sched_targets.push(s);
+    }
+    for s in config.schedulers {
+        if s.is_empty() {
+            return Err("empty entry in schedulers list".into());
+        }
+        if seen_scheds.insert(s.clone()) {
+            sched_targets.push(s);
+        }
+    }
+    if sched_targets.len() > 8 {
+        return Err("at most 8 schedulers may be configured".into());
+    }
+    if config.functions.iter().any(|s| s.fenced) && sched_targets.len() != 1 {
+        return Err("fenced periodic functions require exactly one configured scheduler".into());
+    }
+    let interval = Duration::from_millis(config.heartbeat_ms.unwrap_or(5000).clamp(500, 60000));
+    let mut jobs = match &config.spiffe_registration {
+        Some(config) => jobs::Pools::scoped(&config.job_quotas)?,
+        None => jobs::Pools::default(),
+    };
+    let workload = if let Some(registration) = config.spiffe_registration {
+        if !sched_targets.is_empty()
+            || config.listen.is_some()
+            || config.capacity.is_some()
+            || auth.data_token.is_some()
+            || auth.admin_token.is_some()
+            || config.allow_anonymous
+            || std::env::var_os("WAS_SCHEDULER_TOKEN").is_some()
+        {
+            return Err("SPIFFE registration requires a private worker without legacy scheduling, credentials or capacity".into());
+        }
+        if config
+            .heartbeat_ms
+            .is_some_and(|ms| !(500..=60000).contains(&ms))
+        {
+            return Err("SPIFFE heartbeat_ms must be 500..60000".into());
+        }
+        Some(
+            registration
+                .prepare(config.node.clone(), interval)
+                .await
+                .map_err(|e| format!("SPIFFE registration: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let engine = guest::engine()?;
+    let mut startup = deployment::Startup::prepare(
+        &engine,
+        &config.node,
+        workload.as_ref().map(|worker| worker.identity.as_str()),
+        config.storage,
+        config.functions,
+    )?;
+    let remote = if let Some(endpoint) = config.listen {
+        let mut addresses = tokio::net::lookup_host(&endpoint).await?;
+        let addr = addresses.next().ok_or("listen name has no address")?;
+        if addresses.next().is_some() {
+            return Err("listen name must resolve to one interface".into());
+        }
+        if addr.ip().is_loopback()
+            || addr.ip().is_unspecified()
+            || addr.ip().is_multicast()
+            || addr.ip().to_canonical() != addr.ip()
+        {
+            return Err("listen requires an explicit remote-facing interface IP".into());
+        }
+        Some(tokio::net::TcpListener::bind(addr).await?)
+    } else {
+        None
+    };
+    let local = was_ipc::Listener::bind(&config.node)?;
+    let name = config.node.clone();
+    let epoch = Instant::now();
+    let mut functions = BTreeMap::new();
+    let mut fenced_periodic = Vec::new();
+    let mut periodic_starts = Vec::new();
+    let async_logger = Arc::new(logger::AsyncLogger::from_env(&name, epoch)?);
+    for deployment::Prepared {
+        spec,
+        mut pool,
+        revision,
+    } in startup.prepared.drain(..)
+    {
+        for guest in &mut pool.executors {
+            guest.attach_logger(&async_logger, &name, &spec.name);
+        }
+        let is_fenced = spec.fenced;
+        let fn_name = spec.name.clone();
+        let slots = startup
+            .deployments
+            .reserve(pool.executors.len())
+            .map_err(|(_, message)| message)?;
+        let (mut func, start) =
+            scheduler::launch_pool(spec, pool, epoch, slots, async_logger.export.as_ref())?;
+        periodic_starts.extend(start);
+        func.revision = revision;
+        let func = Arc::new(func);
+        if is_fenced {
+            fenced_periodic.push((
+                fn_name.clone(),
+                func.stop.clone(),
+                func.lease_until_ns.clone(),
+            ));
+        }
+        functions.insert(fn_name, func);
+    }
+
+    let deployments = startup.finish(&mut jobs, &config.node)?;
+    for (name, f) in &functions {
+        deployments.advertise(name, f.queue.as_ref().map(|_| &f.build));
+    }
+    let inventory = deployments.inventory();
+    let async_inflight = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/metrics", get(metrics))
+        .route("/traces", get(traces))
+        .route("/functions", get(list_functions).post(deploy_function))
+        .route("/functions/{name}", delete(delete_function))
+        .route("/functions/{name}/revisions", get(deployment::history))
+        .route(
+            "/functions/{name}/replace/{revision}",
+            post(deployment::replace_module),
+        )
+        .route(
+            "/functions/{name}/rollback/{revision}",
+            post(deployment::rollback),
+        )
+        .route("/invoke/{name}", post(invoke))
+        .route("/invoke/{name}/build/{build}", post(invoke_build))
+        .route(
+            "/raw/{name}/build/{build}",
+            post(invoke_raw_build).layer(DefaultBodyLimit::max(guest::MAX_PAYLOAD)),
+        )
+        .route(
+            "/raw/{name}",
+            post(invoke_raw).layer(DefaultBodyLimit::max(guest::MAX_PAYLOAD)),
+        )
+        .route("/pipeline", post(run_pipeline))
+        .route("/async/{name}", post(invoke_async))
+        .route("/jobs/{id}", get(get_job))
+        .layer(DefaultBodyLimit::max(512 << 10));
+    let state = Arc::new(Node {
+        name: config.node,
+        engine,
+        epoch,
+        functions: RwLock::new(functions),
+        deployments,
+        async_inflight: async_inflight.clone(),
+        jobs,
+        logger: async_logger,
+    });
+    // Scope-aware proxy endpoints are IPC-only. Keep them off the public worker listener.
+    let local_app = app
+        .clone()
+        .route(
+            "/functions/{name}",
+            post(deploy_named).layer(DefaultBodyLimit::max(512 << 10)),
+        )
+        .route("/clients/{owner}/async/{name}", post(scoped_async))
+        .route("/clients/{owner}/jobs/{name}/{id}", get(named_job))
+        .route("/traces/{name}", get(named_traces))
+        .with_state(state.clone());
+    let app = app.with_state(state);
+    // Validate all registrations before spawning any background tasks.
+    let mut registrations = Vec::with_capacity(sched_targets.len());
+    if !sched_targets.is_empty() {
+        // A scheduler credential is distinct from this worker's inbound admin secret.
+        let token = std::env::var("WAS_SCHEDULER_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty());
+        let bound_remote = remote.as_ref().map(|l| l.local_addr()).transpose()?;
+        for sched in sched_targets {
+            let registration = heartbeat::Registration::new(
+                &sched,
+                &name,
+                bound_remote,
+                tls.is_some(),
+                config.capacity,
+                token.as_deref(),
+            )
+            .map_err(|e| format!("scheduler registration ({sched}): {e}"))?;
+            registrations.push(registration);
+        }
+    }
+    let mut heartbeat_handles = Vec::with_capacity(registrations.len() + fenced_periodic.len());
+    let lease_client = registrations.first().map(|r| Arc::new(r.clone_target()));
+    for r in registrations {
+        heartbeat_handles.push(tokio::spawn(r.run(interval, inventory.clone())));
+    }
+    if let Some(client) = lease_client {
+        for (fn_name, fn_stop, until_ns) in fenced_periodic {
+            let c = client.clone();
+            let holder = name.clone();
+            heartbeat_handles.push(tokio::spawn(async move {
+                c.run_periodic_lease(fn_name, holder, 5000, epoch, fn_stop, until_ns)
+                    .await;
+            }));
+        }
+    }
+    let handle = tokio::runtime::Handle::current();
+    let (local_err_tx, local_err_rx) = std::sync::mpsc::sync_channel::<String>(1);
+    let ipc_thread = std::thread::Builder::new()
+        .name("local-ipc".into())
+        .spawn(move || {
+            if let Err(e) = local::serve(local, local_app, handle) {
+                let msg = format!("local service stopped: {e}");
+                eprintln!("{msg}");
+                let _ = local_err_tx.try_send(msg);
+                was_ipc::request_stop();
+            }
+        })?;
+    for start in periodic_starts {
+        start
+            .send(())
+            .map_err(|_| "periodic worker stopped during startup")?;
+    }
+    eprintln!("listening on shm://{name}");
+    if let Some(worker) = workload {
+        heartbeat_handles.push(tokio::spawn(worker.run(inventory)));
+    }
+    let mut serve_result = Ok(());
+    if let Some(listener) = remote {
+        eprintln!("remote listener on {}", listener.local_addr()?);
+        let remote_sem = Arc::new(tokio::sync::Semaphore::new(REMOTE_MAX_IN_FLIGHT));
+        let network = app
+            .layer(axum::middleware::from_fn(remote_request_timeout))
+            .layer(axum::middleware::from_fn_with_state(
+                remote_sem,
+                remote_concurrency_limit,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new(auth),
+                require_bearer_auth,
+            ))
+            .layer(axum::middleware::from_fn(remote_only));
+        serve_result = network::serve(listener, network, tls).await;
+        was_ipc::request_stop();
+    } else {
+        network::stopped().await;
+    }
+    // Allow the two-second drain request to finish after stop detection.
+    let hb_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    for hb in &mut heartbeat_handles {
+        if tokio::time::timeout_at(hb_deadline, &mut *hb)
+            .await
+            .is_err()
+        {
+            hb.abort();
+        }
+    }
+    let _ = ipc_thread.join();
+    // Drain in-flight invoke_async completion tasks so JobStore and AsyncLogger flush cleanly.
+    let async_deadline = Instant::now() + Duration::from_secs(5);
+    while async_inflight.load(Acquire) > 0 && Instant::now() < async_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    serve_result?;
+    if let Ok(local_err) = local_err_rx.try_recv() {
+        return Err(local_err.into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
