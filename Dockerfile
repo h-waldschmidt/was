@@ -79,6 +79,7 @@ RUN apt-get -o Acquire::Retries=3 update && \
 COPY --from=runtime /app/ /app/
 COPY --from=identity-test /identity-test /app/tests/identity-test
 COPY --from=component-example /src/target/sensor-summary.wasm /app/target/
+COPY examples/sensor-summary/input.json /app/examples/sensor-summary/input.json
 COPY --from=load-fixture /src/target/work.wasm /app/target/
 COPY tests/remote.py tests/harness.py tests/remote-tls.py tests/tls_peer.py \
     tests/isolation_cost.py tests/mixed.py tests/sensor.py /app/tests/
