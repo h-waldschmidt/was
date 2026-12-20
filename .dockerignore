@@ -6,4 +6,5 @@
 !control/
 !examples/
 !tests/
+**/target/
 **/__pycache__

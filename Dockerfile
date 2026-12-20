@@ -21,10 +21,13 @@ COPY examples/ examples/
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/go/pkg/mod,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
-    make WASM_STD=c++2b GOFLAGS=-tags=zmq build test-zmq && \
+    make -B WASM_STD=c++2b examples && \
+    make GOFLAGS=-tags=zmq cli node test-zmq && \
     mkdir -p /out/release && \
     cp target/release/was-node /out/release/ && \
-    cp target/was target/was-scheduler target/was-connector target/*.wasm /out/
+    cp target/was target/was-scheduler target/was-connector \
+       target/increment.wasm target/square.wasm target/simd.wasm \
+       target/spin.wasm target/upper.wasm /out/
 
 FROM debian:bookworm-slim AS runtime-base
 
@@ -38,7 +41,8 @@ RUN useradd --system --no-create-home --uid 10001 --user-group was && \
 
 FROM runtime-base AS runtime
 COPY --from=builder /out/ /app/target/
-COPY --from=builder /src/examples /app/examples
+COPY --from=builder /src/examples/a.json /src/examples/b.json /src/examples/scheduler.json \
+    /src/examples/spiffe-proxy.json /src/examples/spiffe-worker.json /src/examples/tenant.json /app/examples/
 
 USER was
 ENTRYPOINT ["/app/target/release/was-node"]
