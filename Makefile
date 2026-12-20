@@ -105,6 +105,10 @@ docker-e2e docker-perf:
 brokers: build
 	python3 tests/brokers.py
 
+.PHONY: test-delivery
+test-delivery: build
+	python3 tests/broker_delivery.py
+
 .PHONY: telemetry memory test-otlp perf-otlp
 test-otlp: build telemetry
 	python3 tests/otlp.py
