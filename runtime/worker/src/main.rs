@@ -716,3 +716,507 @@ fn install_signal_handlers() {
         signal(SIGTERM, on_signal);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::Query;
+    use jobs::http::{JobQuery, job_response};
+    use uuid::Uuid;
+
+    #[test]
+    fn payload_limit_counts_utf8_bytes_before_admission() {
+        let input = |extra| Input::Bytes {
+            payload: "é".repeat(guest::MAX_PAYLOAD / 2 + extra),
+        };
+        assert!(validated_payload(Abi::Bytes, input(0)).is_ok());
+        assert!(matches!(
+            validated_payload(Abi::Bytes, input(1)),
+            Err((StatusCode::PAYLOAD_TOO_LARGE, _))
+        ));
+    }
+
+    #[tokio::test]
+    async fn network_rejects_local_peers() {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(remote_only));
+        for (addr, expected) in [
+            ("127.0.0.1:123", 403),
+            ("[::1]:123", 403),
+            ("[::ffff:127.0.0.1]:123", 403),
+            ("192.0.2.15:123", 200),
+        ] {
+            let req = axum::http::Request::builder()
+                .uri("/health")
+                .extension(axum::extract::ConnectInfo(
+                    addr.parse::<SocketAddr>().unwrap(),
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
+        }
+        for iface in if_addrs::get_if_addrs().unwrap() {
+            let req = axum::http::Request::builder()
+                .uri("/health")
+                .extension(axum::extract::ConnectInfo(SocketAddr::new(iface.ip(), 123)))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 403);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_queue_rejects_without_waiting() {
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        let (reply, _) = oneshot::channel();
+        tx.try_send(Job {
+            input: Payload::I32(0),
+            trace_id: None,
+            release: Instant::now(),
+            reply,
+        })
+        .unwrap();
+        let stats = Arc::new(telemetry::Stats::new());
+        let function = Arc::new(Function {
+            build: artifact::Build {
+                sha256: "1".repeat(64),
+                contract_sha256: "2".repeat(64),
+            },
+            revision: None,
+            schema: None,
+            class: "rt".into(),
+            abi: Abi::I32,
+            stateful: false,
+            max_queue_us: None,
+            concurrency: 1,
+            queue: Some(tx),
+            stats: stats.clone(),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lease_until_ns: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        });
+        let node = Node {
+            name: "test".into(),
+            engine: guest::engine().unwrap(),
+            epoch: Instant::now(),
+            functions: RwLock::new(BTreeMap::from([("inc".into(), function)])),
+            deployments: deployment::Deployments::default(),
+            async_inflight: Arc::new(AtomicUsize::new(0)),
+            jobs: jobs::Pools::default(),
+            logger: Arc::new(logger::AsyncLogger::disabled()),
+        };
+        let result = invoke(
+            State(Arc::new(node)),
+            Path("inc".into()),
+            HeaderMap::new(),
+            Json(Input::I32 { input: 1 }),
+        )
+        .await;
+        let response = result.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["was-admission"], "rejected");
+        assert_eq!(stats.rejected.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn invoke_bytes_roundtrip_and_abi_mismatch() {
+        let eng = guest::engine().unwrap();
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "run_bytes") (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                            (i64.extend_i32_u (local.get $len)))))"#,
+        )
+        .unwrap();
+        let g = guest::Guest::load(&eng, &wasm, 10_000).unwrap();
+        let spec: Spec =
+            serde_json::from_str(r#"{"name":"echo","module":"x","class":"best_effort"}"#).unwrap();
+        let f = Arc::new(scheduler::launch(spec, g, Instant::now()).unwrap());
+        let node = Arc::new(Node {
+            name: "test".into(),
+            engine: eng,
+            epoch: Instant::now(),
+            functions: RwLock::new(BTreeMap::from([("echo".into(), f)])),
+            deployments: deployment::Deployments::default(),
+            async_inflight: Arc::new(AtomicUsize::new(0)),
+            jobs: jobs::Pools::default(),
+            logger: Arc::new(logger::AsyncLogger::disabled()),
+        });
+
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route(
+                "/raw/{name}",
+                post(invoke_raw).layer(DefaultBodyLimit::max(guest::MAX_PAYLOAD)),
+            )
+            .layer(DefaultBodyLimit::max(512 << 10))
+            .with_state(node.clone());
+        let request = axum::http::Request::post("/raw/echo")
+            .body(axum::body::Body::from(vec![0; guest::MAX_PAYLOAD + 1]))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(request).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        // Mismatched i32 input to byte-payload function -> 400.
+        let bad = invoke(
+            State(node.clone()),
+            Path("echo".into()),
+            HeaderMap::new(),
+            Json(Input::I32 { input: 1 }),
+        )
+        .await;
+        assert_eq!(bad.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // Matching payload with W3C traceparent -> 200 with echoed output_payload and trace_id.
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+        );
+        let ok = invoke(
+            State(node.clone()),
+            Path("echo".into()),
+            hdrs,
+            Json(Input::Bytes {
+                payload: "hello json".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["output_payload"], "hello json");
+        assert_eq!(json["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        let history = traces(State(node)).await.into_response();
+        let body = axum::body::to_bytes(history.into_body(), 4096)
+            .await
+            .unwrap();
+        let records: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(records[0]["trace_id"], json["trace_id"]);
+        assert_eq!(records[0]["id"], json["id"]);
+    }
+
+    #[tokio::test]
+    async fn async_invoke_returns_202_and_completes_job() {
+        let eng = guest::engine().unwrap();
+        let wasm = wat::parse_str(
+            r#"(module (func (export "run") (param i32) (result i32) local.get 0 i32.const 1 i32.add))"#,
+        )
+        .unwrap();
+        let g = guest::Guest::load(&eng, &wasm, 10_000).unwrap();
+        let spec: Spec =
+            serde_json::from_str(r#"{"name":"inc","module":"x","class":"best_effort"}"#).unwrap();
+        let f = Arc::new(scheduler::launch(spec, g, Instant::now()).unwrap());
+        let node = Arc::new(Node {
+            name: "test".into(),
+            engine: eng,
+            epoch: Instant::now(),
+            functions: RwLock::new(BTreeMap::from([("inc".into(), f)])),
+            deployments: deployment::Deployments::default(),
+            async_inflight: Arc::new(AtomicUsize::new(0)),
+            jobs: jobs::Pools::default(),
+            logger: Arc::new(logger::AsyncLogger::disabled()),
+        });
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+        );
+        let resp = invoke_async(
+            State(node.clone()),
+            Path("inc".into()),
+            hdrs,
+            Json(Input::I32 { input: 41 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        let job_id: Uuid = serde_json::from_value(v["job_id"].clone()).unwrap();
+        assert_eq!(job_id.get_version_num(), 4);
+        let wrong = job_response(
+            &node,
+            None,
+            job_id,
+            Some("other"),
+            JobQuery { wait_ms: 1000 },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wrong.0, StatusCode::NOT_FOUND);
+        let removed = node.functions.write().unwrap().remove("inc").unwrap();
+        // The completion task cannot run until this current-thread test yields.
+        assert!(Arc::strong_count(&removed) > 1);
+        drop(removed);
+
+        let jr = get_job(
+            State(node.clone()),
+            Path(job_id),
+            Query(JobQuery { wait_ms: 1000 }),
+        )
+        .await
+        .unwrap();
+        let jb = axum::body::to_bytes(jr.into_body(), 4096).await.unwrap();
+        let final_json: serde_json::Value = serde_json::from_slice(&jb).unwrap();
+        assert_eq!(
+            job_response(&node, None, job_id, Some("inc"), JobQuery::default())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(final_json["status"], "ok");
+        assert_eq!(final_json["output"], 42);
+        assert_eq!(final_json["job_id"], v["job_id"]);
+        assert_eq!(final_json["trace_id"], v["trace_id"]);
+        assert!(final_json["invocation_id"].is_u64());
+    }
+
+    #[test]
+    fn remote_tokens_require_tls_and_distinct_roles() {
+        let mut auth = AuthConfig {
+            data_token: None,
+            admin_token: None,
+        };
+        assert!(auth.validate(true, false).is_err());
+        assert!(auth.validate(false, true).is_ok());
+        auth.data_token = Some("data".into());
+        assert!(auth.validate(false, true).is_err());
+        auth.admin_token = auth.data_token.clone();
+        assert!(auth.validate(true, false).is_err());
+        auth.admin_token = Some("admin".into());
+        assert!(auth.validate(true, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn remote_management_requires_an_explicit_admin_token() {
+        use tower::ServiceExt;
+        for data_token in [None, Some("data".to_owned())] {
+            let app = Router::new()
+                .route("/functions", post(|| async { "deployed" }))
+                .route("/functions/{name}", delete(|| async { "deleted" }))
+                .layer(axum::middleware::from_fn_with_state(
+                    Arc::new(AuthConfig {
+                        data_token,
+                        admin_token: None,
+                    }),
+                    require_bearer_auth,
+                ));
+            for (method, path) in [("POST", "/functions"), ("DELETE", "/functions/inc")] {
+                let req = axum::http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::AUTHORIZATION, "Bearer data")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 403);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bearer_auth_protects_remote_routes_except_health() {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/metrics", get(|| async { "m" }))
+            .route("/functions", post(|| async { "deployed" }))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new(AuthConfig {
+                    data_token: Some("s3cr3t".to_string()),
+                    admin_token: Some("adm1n".to_string()),
+                }),
+                require_bearer_auth,
+            ));
+
+        // /health is exempt.
+        let h = axum::http::Request::builder()
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(h).await.unwrap().status(), 200);
+
+        // Missing token -> 401.
+        let m1 = axum::http::Request::builder()
+            .uri("/metrics")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(m1).await.unwrap().status(), 401);
+
+        let duplicate = axum::http::Request::builder()
+            .uri("/metrics")
+            .header(header::AUTHORIZATION, "Bearer s3cr3t")
+            .header(header::AUTHORIZATION, "Bearer adm1n")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(duplicate).await.unwrap();
+        assert_eq!(response.status(), 401);
+        assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+
+        // Wrong token -> 401.
+        let m2 = axum::http::Request::builder()
+            .uri("/metrics")
+            .header(header::AUTHORIZATION, "Bearer wrong")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(m2).await.unwrap().status(), 401);
+
+        // Valid data token -> 200 on /metrics, 401 on admin POST /functions.
+        let m3 = axum::http::Request::builder()
+            .uri("/metrics")
+            .header(header::AUTHORIZATION, "Bearer s3cr3t")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(m3).await.unwrap().status(), 200);
+
+        let a1 = axum::http::Request::builder()
+            .method("POST")
+            .uri("/functions")
+            .header(header::AUTHORIZATION, "Bearer s3cr3t")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(a1).await.unwrap().status(), 401);
+
+        // Valid admin token -> 200 on POST /functions.
+        let a2 = axum::http::Request::builder()
+            .method("POST")
+            .uri("/functions")
+            .header(header::AUTHORIZATION, "Bearer adm1n")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(a2).await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn remote_concurrency_limit_rejects_when_saturated() {
+        use tower::ServiceExt;
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = sem.clone().acquire_owned().await.unwrap();
+        let app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                sem,
+                remote_concurrency_limit,
+            ));
+
+        let req = axum::http::Request::builder()
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()["was-admission"], "rejected");
+
+        drop(held);
+        let req2 = axum::http::Request::builder()
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req2).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn pipeline_chains_functions_in_process_and_stops_on_trap() {
+        let eng = guest::engine().unwrap();
+        let inc_wasm = wat::parse_str(
+            r#"(module (func (export "run") (param i32) (result i32) local.get 0 i32.const 1 i32.add))"#,
+        )
+        .unwrap();
+        let sq_wasm = wat::parse_str(
+            r#"(module (func (export "run") (param i32) (result i32) local.get 0 local.get 0 i32.mul))"#,
+        )
+        .unwrap();
+        let trap_wasm = wat::parse_str(
+            r#"(module (func (export "run") (param i32) (result i32) unreachable))"#,
+        )
+        .unwrap();
+        let mk = |name: &str, wasm: &[u8]| {
+            let g = guest::Guest::load(&eng, wasm, 10_000).unwrap();
+            let spec: Spec = serde_json::from_str(&format!(
+                r#"{{"name":"{name}","module":"x","class":"best_effort"}}"#
+            ))
+            .unwrap();
+            Arc::new(scheduler::launch(spec, g, Instant::now()).unwrap())
+        };
+        let node = Arc::new(Node {
+            name: "pipe-test".into(),
+            engine: eng.clone(),
+            epoch: Instant::now(),
+            functions: RwLock::new(BTreeMap::from([
+                ("inc".into(), mk("inc", &inc_wasm)),
+                ("sq".into(), mk("sq", &sq_wasm)),
+                ("trap".into(), mk("trap", &trap_wasm)),
+            ])),
+            deployments: deployment::Deployments::default(),
+            async_inflight: Arc::new(AtomicUsize::new(0)),
+            jobs: jobs::Pools::default(),
+            logger: Arc::new(logger::AsyncLogger::disabled()),
+        });
+
+        // Happy path: inc(5) -> 6 -> sq(6) -> 36
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+        );
+        let resp = run_pipeline(
+            State(node.clone()),
+            headers,
+            Json(PipelineRequest {
+                steps: vec!["inc".into(), "sq".into()],
+                input: Some(5),
+                payload: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["output"], 36);
+        assert_eq!(v["steps"].as_array().unwrap().len(), 2);
+        let history = traces(State(node.clone())).await.into_response();
+        let body = axum::body::to_bytes(history.into_body(), 4096)
+            .await
+            .unwrap();
+        let records: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        for i in 0..2 {
+            assert_eq!(records[i]["trace_id"], v["trace_id"]);
+            assert_eq!(records[i]["id"], v["steps"][i]["id"]);
+        }
+
+        // Trap in stage 1 stops before stage 2 and returns 422.
+        let resp2 = run_pipeline(
+            State(node),
+            HeaderMap::new(),
+            Json(PipelineRequest {
+                steps: vec!["trap".into(), "sq".into()],
+                input: Some(5),
+                payload: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body2 = axum::body::to_bytes(resp2.into_body(), 4096).await.unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(v2["steps"].as_array().unwrap().len(), 1);
+    }
+}
