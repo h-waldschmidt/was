@@ -30,7 +30,11 @@ func (q *WebhookQueue) eventID(source string, msg Message) string {
 }
 
 func (b *KafkaBroker) eventID(source string, msg Message) string {
-	return "v1:" + source + ":kafka:" + field(msg.Topic) + ":" + strconv.FormatInt(int64(b.partition), 10) + ":" + msg.ID
+	p := b.partition
+	if msg.kafka != nil {
+		p = msg.kafka.partition
+	}
+	return "v1:" + source + ":kafka:" + field(msg.Topic) + ":" + strconv.FormatInt(int64(p), 10) + ":" + msg.ID
 }
 
 func (b *AMQPBroker) eventID(source string, msg Message) string {

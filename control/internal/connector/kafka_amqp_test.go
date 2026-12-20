@@ -266,3 +266,33 @@ func TestKafkaSettlementRequiresPendingRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestManagedKafkaDelivery(t *testing.T) {
+	b := &KafkaBroker{managed: true, topic: "t", pending: &kgo.Record{Topic: "t", Partition: 2, Offset: 4}, handle: &kafkaDelivery{2}}
+	cfg := Config{Target: "shm://a", Function: "process", ABI: "bytes"}
+	if _, err := NewDispatcher(b, cfg); err == nil {
+		t.Fatal("missing source")
+	}
+	cfg.EventSource = "jobs"
+	cfg.MaxRetries = 4
+	if _, err := NewDispatcher(b, cfg); err == nil {
+		t.Fatal("retry budget exceeds group policy")
+	}
+	cfg.MaxRetries = 3
+	if _, err := NewDispatcher(b, cfg); err != nil {
+		t.Fatal(err)
+	}
+	msg := Message{Topic: "t", ID: "4", kafka: b.handle}
+	if _, err := b.delivery(msg); err != nil {
+		t.Fatal(err)
+	}
+	if id := b.eventID("jobs", msg); id != "v1:jobs:kafka:dA:2:4" {
+		t.Fatal(id)
+	}
+	for _, p := range []int32{0, 2} {
+		msg.kafka = &kafkaDelivery{p}
+		if _, err := b.delivery(msg); err == nil {
+			t.Fatal("stale handle accepted")
+		}
+	}
+}

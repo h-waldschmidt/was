@@ -89,7 +89,7 @@ curl -fsS -u guest:guest -H 'Content-Type: application/json' --data '{"propertie
 target/was-connector -broker rabbitmq -broker-addr 127.0.0.1:5672 -topic jobs -function upper
 ```
 
-**Kafka** uses Redpanda locally. Assign a single consumer to each group and partition. Offsets commit after successful delivery or confirmed dead-letter publication. Automatic partition rebalancing is outside this adapter’s current scope.
+**Kafka** uses Redpanda locally. By default, assign a single consumer to each group and partition. Offsets commit after successful delivery or confirmed dead-letter publication.
 
 If offset lookup or polling returns a connection error, including EOF, the connector exits with an error identifying the failed operation. Check broker health and free space before restarting the consumer. It resumes from the committed offset. An exhausted stdin stream and an intentional shutdown still exit cleanly.
 
@@ -98,6 +98,15 @@ docker compose exec -T kafka rpk -X brokers=127.0.0.1:9092 topic create jobs job
 printf 'hello\n' | docker compose exec -T kafka rpk -X brokers=127.0.0.1:9092 topic produce jobs
 target/was-connector -broker kafka -broker-addr 127.0.0.1:9092 -topic jobs -partition 0 -function upper
 ```
+
+For automatic assignment, give each replica the same group and event source.
+
+```sh
+target/was-connector -broker kafka -broker-addr 127.0.0.1:9092 -topic jobs \
+  -kafka-group -group processors -event-source site1 -function handle
+```
+
+Use a bytes guest that understands the envelope below. Each member finishes one record before releasing its assignment. Use at most three retries to stay within the two-minute rebalance window. A lost session or uncertain commit can still cause redelivery. Deduplicate effects by event ID. Never mix manual and managed consumers in one group. New groups read retained records from the start.
 
 ## Stable event identity and acknowledgement
 
