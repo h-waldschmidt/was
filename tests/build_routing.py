@@ -95,6 +95,21 @@ def main():
     print("Mixed-build proxy, lease, raw input, stale placement, legacy inventory and recovery passed")
 
 
+def full_roster():
+    names = [f"f{i:063d}" for i in range(32)]
+    builds = {name: {"sha256": "a" * 64, "contract_sha256": "b" * 64} for name in names}
+    nodes = [dict(address=f"shm://slot-{i}", capacity=1, functions=names, builds=builds)
+             for i in range(64)]
+    with Cluster() as c:
+        router = c.start("full", dict(nodes=nodes))
+        snapshot = cli(router, "nodes")
+        check(len(json.dumps(snapshot, separators=(",", ":"))) > (512 << 10) + 1024, "fixture too small")
+        check(len(snapshot) == 64 and all(n["builds"] == builds for n in snapshot), "incomplete roster")
+        cli(router, "drain", nodes[-1]["address"])
+        check(cli(router, "nodes")[-1]["draining"], "lost last node in a large snapshot")
+    print("Full worker inventory and drain visibility passed")
+
+
 def retirement():
     with Cluster() as c:
         router = c.router(name="operator", heartbeat_ttl_ms=1500)
@@ -120,4 +135,5 @@ def retirement():
 
 if __name__ == "__main__":
     main()
+    full_roster()
     retirement()

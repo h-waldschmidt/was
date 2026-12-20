@@ -421,7 +421,9 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// was_exchange finishes reading the request before copying the reply.
 	// Proven non-delivery leaves the frame intact for the one safe retry.
 	buf := pooled[:]
-	if r.URL.Path == "/traces" || r.URL.Path == "/metrics" {
+	// A full 64-worker inventory can exceed the 512 KiB invocation frame.
+	switch r.URL.Path {
+	case "/traces", "/metrics", "/nodes":
 		buf = make([]byte, (4<<20)+3)
 	}
 	var n int
