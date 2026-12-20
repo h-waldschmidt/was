@@ -42,7 +42,7 @@ jobs:
       - run: make lint
       - name: Check optional WASI guest execution
         if: runner.os == 'Linux'
-        run: cargo test --locked --features wasi --bin was-node -- wasi::
+        run: 'cargo test --locked --features wasi --bin was-node -- wasi::'
       - run: make e2e
       - run: make test-recovery
       - run: make test-webhooks
