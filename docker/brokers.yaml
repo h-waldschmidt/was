@@ -1,0 +1,90 @@
+# Disposable test brokers for a native was-connector. Bind only on loopback.
+services:
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:${REDIS_PORT:-6379}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    ports:
+      - "127.0.0.1:${AMQP_PORT:-5672}:5672"
+      - "127.0.0.1:${AMQP_HTTP_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 4s
+      timeout: 5s
+      retries: 20
+
+  kafka:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.11
+    command:
+      - redpanda
+      - start
+      - --smp
+      - "1"
+      - --memory
+      - 256M
+      - --overprovisioned
+      # The disposable topics contain a few records each. Keep them on disk
+      # without reserving 32 MiB for every partition and offset log.
+      - --set
+      - redpanda.segment_fallocation_step=1048576
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - internal://127.0.0.1:9092,external://127.0.0.1:${KAFKA_PORT:-9092}
+    ports: ["127.0.0.1:${KAFKA_PORT:-9092}:19092"]
+    healthcheck:
+      test: ["CMD", "rpk", "-X", "brokers=127.0.0.1:9092", "cluster", "info"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  zenoh:
+    image: eclipse/zenoh:1.6.2
+    init: true
+    command: ["--rest-http-port", "8000"]
+    profiles: ["events"]
+    ports: ["127.0.0.1:${ZENOH_PORT:-8000}:8000"]
+
+  zmq:
+    build:
+      context: .
+      dockerfile: Dockerfile.publisher
+    profiles: ["events"]
+    ports: ["127.0.0.1:${ZMQ_PORT:-5555}:5555"]
+
+  events-worker:
+    profiles: ["events"]
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["docker/events-worker.json"]
+    volumes:
+      - ./events-worker.json:/app/docker/events-worker.json:ro
+    shm_size: 256m
+    environment:
+      WAS_LOG: json
+
+  pull:
+    profiles: ["events"]
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    entrypoint: ["/app/target/was-connector"]
+    command: ["-broker", "zmq", "-broker-addr", "zmq:5555", "-function", "upper", "-target", "events-worker:8081"]
+    depends_on: [events-worker, zmq]
+
+  subscribe:
+    profiles: ["events"]
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    entrypoint: ["/app/target/was-connector"]
+    command: ["-broker", "zenoh", "-broker-addr", "zenoh:8000", "-topic", "was/events", "-function", "upper", "-target", "events-worker:8081"]
+    depends_on: [events-worker, zenoh]

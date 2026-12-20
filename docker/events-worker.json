@@ -1,0 +1,8 @@
+{
+  "node": "events",
+  "listen": "events-worker:8081",
+  "allow_anonymous": true,
+  "functions": [
+    {"name":"upper", "module":"target/upper.wasm", "class":"best_effort"}
+  ]
+}

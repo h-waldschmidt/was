@@ -1,0 +1,8 @@
+{
+  "allow_anonymous": true,
+  "listen": "scheduler:8080",
+  "nodes": [
+    {"address": "worker-a:8081", "capacity": 4},
+    {"address": "worker-b:8082", "capacity": 4}
+  ]
+}
