@@ -6,7 +6,7 @@ import secrets
 import subprocess
 import time
 
-from harness import check, wait_for
+from harness import check, stop, wait_for
 
 
 def command(*args, data=None, timeout=90):
@@ -36,11 +36,14 @@ def measure(args, mode, start, run, container):
     with subprocess.Popen([*run, "target/was", "-node", router, "-expect", "7",
                            "-n", str(args.samples), "bench", "inc", "6"],
                           text=True, stdout=subprocess.PIPE) as load:
-        time.sleep(0.5)
-        loaded = usage()
-        check(load.poll() is None, "increase --samples so load spans the resource sample")
-        output, _ = load.communicate(timeout=120)
-        check(load.returncode == 0, "load failed")
+        try:
+            time.sleep(0.5)
+            loaded = usage()
+            check(load.poll() is None, "increase --samples so load spans the resource sample")
+            output, _ = load.communicate(timeout=60 + args.samples / 500)
+            check(load.returncode == 0, "load failed")
+        finally:
+            stop(load)
     result = json.loads(output)
     check(result["samples"] == args.samples and result["output_checked"], "unchecked result")
     call(worker, "deploy", "inc", "target/square.wasm")
